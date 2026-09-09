@@ -1,0 +1,418 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+##Setup 
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(ggforce)
+library(ggbeeswarm)
+library(sf)
+library(spatstat)
+library(scales)
+#library(htmlwidgets)
+#library(ggsignif)
+
+setwd("C:/Users/seandh/Documents/2d_panc")
+
+whole_df <- read_csv("./all_subjects.csv")
+#panc_areas_df <- read_excel("./slice_areas.xlsx")
+
+subject_ids <- c("H95", "H117", "H127", "H133", "H135", "H145", "H154", "H164", "H68", "H150")
+
+buffer_value <- 500
+
+#functions
+get_rmax <- function(data){
+    pp_sf <- st_as_sf(data$ppp)
+    w_sf <- st_geometry(pp_sf[pp_sf$label == "window", ])
+    
+    area <- st_area(w_sf)
+    bbox <- st_bbox(w_sf)
+
+    w_height <- bbox[["ymax"]] - bbox[["ymin"]]
+    w_width <- bbox[["xmax"]] - bbox[["xmin"]]
+    
+    r_max <- min(w_width, w_height) / 4
+    return(seq(from = 0, to = r_max, length.out = 513))
+}
+
+get_dclf_data <- function(data, args, type = "ripley") {
+  if(type == "ripley") {
+    dclf_result <- dclf.test(data, fun = Lest, nsim = 99, r = args, correction = "Ripley")
+  }else {
+    dclf_results <- dclf.test(data, fun = Fest, rmax = args, correction = "km", nsim = 99)
+  }
+  print(dclf_result$p.value)
+  return(dclf_result)
+}
+
+
+get_tissue_data <- function(df) {
+  scan_pts <- st_as_sf(data.frame(x = df$X, y = df$Y), coords = c("x", "y"))
+  tissue_hull <- st_concave_hull(st_union(scan_pts), method = "concaveman", 0.5)
+  tissue_hull_dilated <- st_buffer(tissue_hull, buffer_value)
+  
+  W <- as.owin(tissue_hull_dilated)
+  
+  curr_scan_pp <- ppp(df$X, df$Y, window = W)
+  #curr_scan_pp <- unique(curr_scan_pp)
+  
+  return(list(hull = tissue_hull_dilated, ppp = curr_scan_pp, w = W)) 
+}
+
+
+#aesthetics
+species_plotting <- list(
+  actual = c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos"),
+  label = c("INS", "GCG","SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST"))
+
+ordered_bins <- list(ied = c("(-Inf,21]", "(21,30]", "(30,42]", "(42,60]", "(60,85]", "(85,120]", "(120,170]", "(170,241]", "(241,340]", "(340,480]", "(480, Inf]"),
+                     type = c("(-Inf,40]", "(40,100]", "(100,200]", "(200, Inf]"))
+
+group_labels <- list(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+
+theme_lines <- theme_classic() +
+  theme(panel.grid.major.y = element_line(linetype = 2), 
+        text = element_text(size = 8, family = "sans"))
+
+theme_nolines <- theme_classic() +
+  theme(text = element_text(size = 8, family = "sans"))
+
+bin_breaks <- c(-Inf, 21, 30, 42, 60, 85, 120, 170, 241, 340, 480, Inf)
+bin_breaks_type <- c(-Inf, 40, 100, 200, Inf)
+
+whole_df$ied_bin <- cut(whole_df$ied, breaks = bin_breaks)
+whole_df$type_bin <- cut(whole_df$ied, breaks = bin_breaks_type)
+```
+
+##Ripley's K testing
+
+```{r}
+signif_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(signif_df) <- c("subject_id", "org_scan", "group_name", "p_val")
+signif_df <- signif_df %>%
+  mutate(subject_id = as.character(subject_id),
+         group_name = as.character(group_name))
+
+groups <- c("type_bin", "islet_species")
+point_cutoff <- 10
+
+for (id in subject_ids) {
+  
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  for (scan in scan_list) {
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(paste(id, unique(curr_scan_df$Original_Scan), sep = "-"))
+    #curr_scan_df <- unique(curr_scan_df)
+    
+    #set up polygonal window
+    tissue_data <- get_tissue_data(curr_scan_df)
+    r_vals <- get_rmax(tissue_data)
+    
+    #iterate through all subsets of interest
+    for (group in groups) {
+      #print(group)
+      groups_list <- unique(curr_scan_df[[group]])
+      
+      #print(groups_list)
+      marks(tissue_data$ppp) <- curr_scan_df[[group]]
+      #print(marks(tissue_data$ppp))
+      
+      for(item in groups_list) {
+        print(paste(id, scan, item, sep = "-"))
+        tissue_data$ppp_sub <- subset(tissue_data$ppp, marks == item)
+        tissue_data$ppp_sub <- unique(tissue_data$ppp_sub)
+        
+        if(npoints(tissue_data$ppp_sub) > point_cutoff) {
+          test_result <- get_dclf_data(tissue_data$ppp_sub, r_vals)
+        }else{
+          test_result <- list("p.value" = NA)
+        }
+        
+        
+        signif_df <- signif_df %>%
+          add_row(subject_id = id,
+                  org_scan = scan,
+                  group_name = item,
+                  p_val = test_result$p.value)
+        
+        #print(tail(signif_df))
+      }
+      
+    }
+  }
+}
+
+write_csv(signif_df, "./generated_data/merged/spatial/ripleys/ripleys-pval.csv")
+```
+
+```{r}
+k_p.df <- read_csv("./generated_data/merged/spatial/ripleys/ripleys-pval.csv")
+
+get_region_cutoff <- function(int_list) {
+  maximum <- max(int_list)
+  minimum <- min(int_list)
+  list_range <- maximum - minimum
+  
+  head_cut <- round(list_range / 5)
+  remainder <- maximum - head_cut
+  half <- floor(remainder / 2)
+  body_cut <- maximum - half
+  
+  list(head_range = c(minimum:(head_cut - 1)),
+       body_range = c(head_cut:(body_cut - 1)),
+       tail_range = c(body_cut:maximum)
+  )
+}
+
+k_p_reg.df <- as.data.frame(matrix(nrow = 0, ncol = 5))
+colnames(k_p_reg.df) <- c(colnames(k_p.df), "region")
+
+for (id in subject_ids) {
+  curr_k.df <- subset(k_p.df, subject_id == id)
+  scan_list <- unique(curr_k.df$org_scan)
+  cutoff_list <- get_region_cutoff(scan_list)
+  
+  curr_k.df <- curr_k.df %>%
+    mutate(region = case_when(
+      org_scan %in% cutoff_list$head_range ~ "H",
+      org_scan %in% cutoff_list$body_range ~ "B",
+      org_scan %in% cutoff_list$tail_range ~ "T"
+    ))
+  
+  k_p_reg.df <- rbind(k_p_reg.df, curr_k.df)
+}
+
+subpop_props <- k_p.df %>%
+  drop_na() %>%
+  mutate(group_name = recode(group_name, !!!group_labels)) %>%
+  group_by(group_name) %>%
+  mutate(count = n()) %>%
+  filter(p_val < 0.02) %>%
+  summarize(sig_prop = n() / first(count))
+
+reg_props <- k_p_reg.df %>%
+  group_by(region) %>%
+  mutate(count = n()) %>%
+  filter(p_val < 0.02) %>%
+  summarize(sig_prop = n() / first(count))
+
+```
+
+##Empty-space testing
+
+```{r}
+signif_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(signif_df) <- c("subject_id", "org_scan", "group_name", "p_val")
+signif_df <- signif_df %>%
+  mutate(subject_id = as.character(subject_id),
+         group_name = as.character(group_name))
+
+groups <- c("type_bin", "islet_species")
+point_cutoff <- 10
+
+for (id in subject_ids) {
+  
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  for (scan in scan_list) {
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(paste(id, unique(curr_scan_df$Original_Scan), sep = "-"))
+    #curr_scan_df <- unique(curr_scan_df)
+    
+    #set up polygonal window
+    tissue_data <- get_tissue_data(curr_scan_df)
+    r_vals <- get_rmax(tissue_data)
+    
+    #iterate through all subsets of interest
+    for (group in groups) {
+      #print(group)
+      groups_list <- unique(curr_scan_df[[group]])
+      
+      #print(groups_list)
+      marks(tissue_data$ppp) <- curr_scan_df[[group]]
+      #print(marks(tissue_data$ppp))
+      
+      for(item in groups_list) {
+        print(paste(id, scan, item, sep = "-"))
+        tissue_data$ppp_sub <- subset(tissue_data$ppp, marks == item)
+        tissue_data$ppp_sub <- unique(tissue_data$ppp_sub)
+        
+        if(npoints(tissue_data$ppp_sub) > point_cutoff) {
+          test_result <- get_dclf_data(tissue_data$ppp_sub, r_vals, "empty-space")
+        }else{
+          test_result <- list("p.value" = NA)
+        }
+        
+        
+        signif_df <- signif_df %>%
+          add_row(subject_id = id,
+                  org_scan = scan,
+                  group_name = item,
+                  p_val = test_result$p.value)
+        
+        #print(tail(signif_df))
+      }
+      
+    }
+  }
+}
+
+write_csv(signif_df, "./generated_data/merged/spatial/empty-space/empty-space-pval.csv")
+```
+
+```{r}
+F_p.df <- read_csv("./generated_data/merged/spatial/empty-space/empty-space-pval.csv")
+
+get_region_cutoff <- function(int_list) {
+  maximum <- max(int_list)
+  minimum <- min(int_list)
+  list_range <- maximum - minimum
+  
+  head_cut <- round(list_range / 5)
+  remainder <- maximum - head_cut
+  half <- floor(remainder / 2)
+  body_cut <- maximum - half
+  
+  list(head_range = c(minimum:(head_cut - 1)),
+       body_range = c(head_cut:(body_cut - 1)),
+       tail_range = c(body_cut:maximum)
+  )
+}
+
+F_p_reg.df <- as.data.frame(matrix(nrow = 0, ncol = 5))
+colnames(F_p_reg.df) <- c(colnames(F_p.df), "region")
+
+for (id in subject_ids) {
+  curr_F.df <- subset(F_p.df, subject_id == id)
+  scan_list <- unique(curr_F.df$org_scan)
+  cutoff_list <- get_region_cutoff(scan_list)
+  
+  curr_F.df <- curr_F.df %>%
+    mutate(region = case_when(
+      org_scan %in% cutoff_list$head_range ~ "H",
+      org_scan %in% cutoff_list$body_range ~ "B",
+      org_scan %in% cutoff_list$tail_range ~ "T"
+    ))
+  
+  F_p_reg.df <- rbind(F_p_reg.df, curr_F.df)
+}
+
+subpop_props <- F_p.df %>%
+  drop_na() %>%
+  mutate(group_name = recode(group_name, !!!group_labels)) %>%
+  group_by(group_name) %>%
+  mutate(count = n()) %>%
+  filter(p_val < 0.02) %>%
+  summarize(sig_prop = n() / first(count))
+
+reg_props <- F_p_reg.df %>%
+  group_by(region) %>%
+  mutate(count = n()) %>%
+  filter(p_val < 0.02) %>%
+  summarize(sig_prop = n() / first(count))
+
+```
+
+##Border distance testing
+
+```{r null dist}
+bdist_df <- read.csv("./generated_data/merged/spatial/bdist/bdist.csv")
+bdist_scaled_df <- bdist_df %>%
+  group_by(subject_id, org_scan) %>%
+  mutate(norm_dist = scales::rescale(dist)) %>%
+  ungroup()
+
+null_bdist_merged_df <- as.data.frame(matrix(nrow = 0, ncol = 5))
+colnames(null_bdist_merged_df) <- c("subject_id", "org_scan", "group_name", "sim", "bdist")
+
+for (id in subject_ids) {
+  print(id)
+  curr_null_df <- read_csv(paste("./generated_data/", id, "/spatial/bdist/", id, "-bdist-null.csv", sep = ""))
+  
+  null_bdist_merged_df <- rbind(null_bdist_merged_df, curr_null_df)
+}
+
+null_norm_df <- null_bdist_merged_df %>%
+  group_by(subject_id, org_scan) %>%
+  mutate(bdist = scales::rescale(bdist)) %>%
+  ungroup()
+
+sim_kw <- c()
+
+for (sim_val in 1:999) { 
+  #curr_sim_df <- subset(null_norm_df, sim == sim_val)
+  curr_sim_df <- subset(null_bdist_merged_df, sim == sim_val)
+  curr_kw <- kruskal.test(bdist ~ group_name, data = curr_sim_df)
+  print(paste(sim_val, unname(curr_kw$statistic)))
+  sim_kw <- c(sim_kw, unname(curr_kw$statistic)) 
+}
+print(sim_kw)
+
+emp_kw <- kruskal.test(dist ~ species, data = bdist_df)
+emp_val <- unname(emp_kw$statistic)
+print(emp_val)
+
+p_high <- (sum(sim_kw >= emp_val) + 1) / (length(sim_kw) + 1)
+print(p_high)
+
+get_monte_test <- function(emp_val, id_val, scan_num, item, null_df) {
+  sim_vals <- null_df %>%
+    filter(subject_id == id_val, org_scan == scan_num, group_name == item) %>%
+    pull(bdist)
+  print(paste(id_val, scan_num, item, sep = "-"))
+  print(paste("Empirical:", emp_val))
+  print(paste("Simulated mean:", mean(sim_vals)))
+  #print(sim_vals)
+  
+  all_vals <- c(emp_val, sim_vals)
+  
+  p_low  <- (sum(sim_vals <= emp_val) + 1) / (length(sim_vals) + 1)
+  print(p_low)
+  p_high <- (sum(sim_vals >= emp_val) + 1) / (length(sim_vals) + 1)
+  print(p_high)
+  p_value <- min(1, 2 * min(p_low, p_high))
+  
+  list(p_val = p_value,
+       rank_val = rank(all_vals)[1] / length(all_vals))
+} 
+
+bdist_p_df <- bdist_scaled_df %>%
+  select(!type_bin) %>%
+  #pivot_longer(cols = c(type_bin, species), values_to = "group_name", names_to = NULL) %>%
+  group_by(subject_id, org_scan, species) %>%
+  summarize(norm_dist = mean(norm_dist)) %>%
+  group_by(subject_id, org_scan, species) %>%
+  mutate(vals = list(get_monte_test(norm_dist, unique(.data$subject_id), unique(.data$org_scan), unique(.data$species), null_norm_df))) %>%
+  unnest_wider(vals)
+
+bdist_noscale_df <- bdist_df %>%
+  select(!type_bin) %>%
+  #pivot_longer(cols = c(type_bin, species), values_to = "group_name", names_to = NULL) %>%
+  group_by(subject_id, org_scan, species) %>%
+  summarize(norm_dist = mean(dist)) %>%
+  group_by(subject_id, org_scan, species) %>%
+  mutate(vals = list(get_monte_test(norm_dist, unique(.data$subject_id), unique(.data$org_scan), unique(.data$species), null_bdist_merged_df))) %>%
+  unnest_wider(vals)
+
+
+```
+

@@ -1,0 +1,946 @@
+---
+title: "Spatial Statistics Calculation"
+author: "Sean Dufault-Hunter"
+output: html_notebook
+---
+
+## Setup
+Loads all required packages, datatable and functions. 
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(ggforce)
+#library(plotly)
+library(rstatix)
+#library(gghighlight)
+library(sf)
+library(spatstat)
+library(scales)
+#library(htmlwidgets)
+#library(ggsignif)
+
+setwd("C:/Users/seandh/Documents/2d_panc")
+
+whole_df <- read_csv("./all_subjects.csv")
+panc_areas_df <- read_excel("./slice_areas.xlsx")
+
+subject_ids <- c("H95", "H117", "H127", "H133", "H135", "H145", "H154", "H164", "H68", "H150")
+
+buffer_value <- 500
+
+get_true_area <- function(df, id, scan) {
+  true_area <- df[df$id == paste(id, scan, sep = "-"), ]
+  return(as.numeric(true_area[2]))
+}
+
+get_tissue_data <- function(df) {
+    scan_pts <- st_as_sf(data.frame(x = df$X, y = df$Y), coords = c("x", "y"))
+    tissue_hull <- st_concave_hull(st_union(scan_pts), method = "concaveman", 0.5)
+    tissue_hull_dilated <- st_buffer(tissue_hull, buffer_value)
+    
+    W <- as.owin(tissue_hull_dilated)
+    
+    curr_scan_pp <- ppp(df$X, df$Y, window = W)
+    curr_scan_pp <- unique(curr_scan_pp)
+    
+    return(list(hull = tissue_hull_dilated, ppp = curr_scan_pp, w = W)) 
+}
+
+get_L_data <- function(data, args, scan = 99) {
+  L <- envelope(data, fun = Lest, nsim = 99, global = TRUE, r = args, correction = "Ripley")
+  L_df <- as.data.frame(L)
+  if(scan != 99){
+    L_df$org_scan <- scan
+  }
+  return(L_df)
+}
+
+get_rmax <- function(data){
+    pp_sf <- st_as_sf(data$ppp)
+    w_sf <- st_geometry(pp_sf[pp_sf$label == "window", ])
+    
+    area <- st_area(w_sf)
+    bbox <- st_bbox(w_sf)
+
+    w_height <- bbox[["ymax"]] - bbox[["ymin"]]
+    w_width <- bbox[["xmax"]] - bbox[["xmin"]]
+    
+    r_max <- min(w_width, w_height) / 4
+    return(seq(from = 0, to = r_max, length.out = 513))
+}
+
+get_extra_prop <- function(df, cutoff) {
+  val <- df[which.min(abs(df$r - cutoff)), c("obs", "theo")]
+  #print(val)
+  val <- val %>%
+    mutate(obs = (obs^2) * pi,
+           theo = (theo^2) * pi)
+  val <- (val$obs / val$theo) - 1
+  
+  data.frame(group_name = first(df$group_name),
+             subject_id = first(df$subject_id),
+             org_scan = first(df$org_scan),
+             prop = val,
+             dist = cutoff)
+  
+}
+  
+get_k_null <- function(radii, data, freq) {
+  curr_df <- as.data.frame(matrix(nrow = 1, ncol = 4))
+  colnames(curr_df) <- as.character(radii)  
+  
+  for (r in radii) {            
+        
+        curr_sum <- 0
+        edge_weights <- edge.Ripley(data$ppp_sub, rep(r, npoints(data$ppp_sub)), data$W)
+    
+        curr_r_vals <- crosspaircounts(data$ppp_sub, data$ppp_ex, r)
+        
+        curr_r_vals <- sapply(curr_r_vals, \(x){
+          rand_points <- sample(c(1, 0), size = x, replace = TRUE, prob = c(freq, (1 - freq)))
+          sum(rand_points)
+        })
+        
+        curr_sum_corrected <- sum(curr_r_vals * as.vector(edge_weights))
+        curr_df[[as.character(r)]] <- curr_sum_corrected / npoints(data$ppp)
+    }
+  return(curr_df)
+}
+
+get_k_custom <- function(radii, data) {
+  curr_df <- as.data.frame(matrix(nrow = 1, ncol = 4))
+  colnames(curr_df) <- as.character(radii)
+  
+  for (r in radii) {
+    curr_sum <- 0
+    edge_weights <- edge.Ripley(data$ppp_sub, rep(r, npoints(data$ppp_sub)), data$W)
+    
+    curr_r_vals <- applynbd(data$ppp_sub, R = rep(r, npoints(data$ppp_sub)), exclude = TRUE, FUN = \(Y, ...) {
+      npoints(Y)})
+    
+    curr_sum_corrected <- sum(curr_r_vals * as.vector(edge_weights))
+    curr_df[[as.character(r)]] <- curr_sum_corrected / npoints(data$ppp_sub)
+  }
+  return(curr_df)
+}
+
+species_plotting <- list(
+  actual = c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos"),
+  label = c("INS", "GCG","SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST"))
+
+common_colors_val <- c("#FFC20A", "#0C7BDC")
+
+theme_lines <- theme_classic() +
+  theme(panel.grid.major.y = element_line(linetype = 2), 
+        text = element_text(size = 8, family = "sans"))
+
+theme_nolines <- theme_classic() +
+  theme(text = element_text(size = 8, family = "sans"))
+
+bin_breaks <- c(-Inf, 21, 30, 42, 60, 85, 120, 170, 241, 340, 480, Inf)
+bin_breaks_type <- c(-Inf, 40, 100, 200, Inf)
+
+whole_df$ied_bin <- cut(whole_df$ied, breaks = bin_breaks)
+whole_df$type_bin <- cut(whole_df$ied, breaks = bin_breaks_type)
+```
+
+## Ripley's K
+
+Ripley's K is calculated per-slice per-donor on all islets and each subpopulation defined by the type_bin and islet_species columns. L function is used as it allows for conversion to H(r). Note the point cutoff of 10. 99 simulations of CSR are used to generate the confidence envelope. No edge correction is applied, as we would expect zero points to lie outside the defined boundaries. For completeness, values were also computed with the "ripley" correction applied, and we observed little difference -- hence why it goes unmentioned in the paper. 
+
+Plots are generated subject by subject and merged in the subsequent chunk due to the compute time. 
+
+```{r k(t)}
+col_names <- c("r", "theo", "iso", "org_scan", "Region")
+groups <- c("type_bin", "islet_species")
+point_cutoff <- 10
+
+for (id in subject_ids) {
+  
+  all_L_df <- as.data.frame(matrix(nrow = 0, ncol = 5))
+  colnames(all_L_df) <- col_names
+  
+  all_group_L_df <- as.data.frame(matrix(nrow = 0, ncol = 7))
+  colnames(all_group_L_df) <- c(col_names, "group_name", "n")
+
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- sort(unique(curr_subject_df$Original_Scan))  
+  
+  curr_subject_areas_df <- panc_areas_df[grepl(id, panc_areas_df$id), ]
+  curr_subject_areas_df$id <- str_split_i(curr_subject_areas_df$id, "-", 2)
+  
+  for (scan in scan_list) {
+    
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(paste(id, unique(curr_scan_df$Original_Scan), sep = "-"))
+    
+    #compute hull and r values
+    true_area <- get_true_area(curr_subject_areas_df, id, scan)
+    
+    tissue_data <- get_tissue_data(curr_scan_df)
+    
+    r_args <- get_rmax(tissue_data)
+    #print(r_args)
+    
+    #L(r) calculations for all islets in scan
+    L_df <- get_L_data(tissue_data$ppp, r_args, scan)
+    
+    L_df$Region <- curr_scan_df$Region[1]
+    
+    all_L_df <- rbind(all_L_df, L_df)
+    
+    #calculate L(r) for each subgroup in scan
+    for (group in groups) {
+      
+      i <- 1
+      
+      print(group)
+      group_L <- as.data.frame(matrix(nrow = 0, ncol = 7))
+      colnames(group_L) <- c(col_names, "group_name", "n")
+      
+      pplist <- by(curr_scan_df, curr_scan_df[[group]], function(df){
+        ppp(x = df$X, y = df$Y, window = tissue_data$w)
+      })
+      
+      group_vals <- names(pplist)
+      #print(group_vals)
+      nonempty_pp <- lapply(pplist, function(pp){pp$n > point_cutoff && !is.null(pp)})
+      
+      pplist <- pplist[unlist(nonempty_pp)]
+      group_vals <- group_vals[unlist(nonempty_pp)]
+      #print(group_vals)
+      
+      for (pp in pplist) {
+        
+        print(group_vals[i])
+        
+        curr_L <- get_L_data(pp, r_args, scan)
+        curr_L$group_name <- group_vals[i]
+        curr_L$Region <- curr_scan_df$Region[1]
+        curr_L$n <- pp$n
+        group_L <- rbind(group_L, curr_L)
+      
+        i <- i + 1
+        
+      }
+      
+      all_group_L_df <- rbind(all_group_L_df, group_L)
+      
+      }
+    }
+    
+    write.csv(all_L_df, paste("./generated_data/", id, "/spatial/ripleys/", id, "-", "ripleys_all-islets.csv", sep = ""))
+    write.csv(all_group_L_df, paste("./generated_data/", id, "/spatial/ripleys/", id, "-", "ripleys_faceted-islets.csv", sep = "")) 
+  }
+    
+```
+
+Subject plots are merged into a shared dataframe. 
+
+```{r k(t) merge}
+  
+col_names <- c("r", "obs", "theo", "lo", "hi", "org_scan", "Region", "subject_id")
+col_names_facet <- c("r", "obs", "theo", "lo", "hi", "org_scan", "group_name", "Region", "n", "subject_id")
+
+merged_ripleys_df <- as.data.frame(matrix(nrow = 0, ncol = 8))
+colnames(merged_ripleys_df) <- col_names
+
+merged_ripleys_facet_df <- as.data.frame(matrix(nrow = 0, ncol = 10))
+colnames(merged_ripleys_facet_df) <- col_names_facet
+
+for(id in subject_ids) {
+  
+  print(id) 
+  curr_all_df <- read.csv(paste("./generated_data/", id, "/spatial/ripleys/", id, "-ripleys_all-islets.csv", sep = ""))
+  curr_all_df <- curr_all_df[, -1]
+  curr_all_df$subject_id <- id
+    
+  curr_faceted_df <- read.csv(paste("./generated_data/", id, "/spatial/ripleys/", id, "-ripleys_faceted-islets.csv", sep = ""))
+  curr_faceted_df <- curr_faceted_df[, -1]
+  curr_faceted_df$subject_id <- id
+  
+  scan_list <- sort(unique(curr_all_df$org_scan))
+  
+  print(head(merged_ripleys_df))
+  print(head(merged_ripleys_facet_df))
+  
+  for (scan in scan_list) {
+    
+    curr_scan_all_df <- curr_all_df[curr_all_df$org_scan == scan, ]
+    curr_scan_faceted_df <- curr_faceted_df[curr_faceted_df$org_scan == scan, ]
+    print(unique(curr_scan_all_df$org_scan))
+    
+    merged_ripleys_df <- rbind(merged_ripleys_df, curr_scan_all_df)
+    merged_ripleys_facet_df <- rbind(merged_ripleys_facet_df, curr_scan_faceted_df)
+    
+  }
+  
+}
+
+write.csv(merged_ripleys_df, "./generated_data/merged/spatial/ripleys/merged_ripleys.csv")
+write.csv(merged_ripleys_facet_df, "./generated_data/merged/spatial/ripleys/merged-faceted_ripleys.csv")
+```
+
+Ripley's values are converted to H(r) then plotted. 
+
+```{r k(t) plotting, fig.width = 25, fig.height = 10}
+merged_ripleys_df <- read_csv("./generated_data/merged/spatial/ripleys/merged_ripleys.csv")
+merged_ripleys_facet_df <- read_csv("./generated_data/merged/spatial/ripleys/merged-faceted_ripleys.csv")
+
+#convert values to H(r)
+h_df <- merged_ripleys_df %>%
+  mutate(obs = obs - r,
+            theo = theo - r,
+            lo = lo - r,
+            hi = hi - r)
+
+h_facet_df <- merged_ripleys_facet_df %>%
+  mutate(obs = obs - r,
+         theo = theo - r,
+         lo = lo - r,
+         hi = hi - r)
+
+#per-scan H(r) plotting
+group_labels <- as_labeller(c(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST",
+  "(-Inf,40]" = "<40",
+  "(40,100]" = "40-100",
+  "(100,200]" = "100-200",
+  "(200, Inf]" = ">200"))
+
+facet_order <- c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos", "(-Inf,40]", "(40,100]", "(100,200]", "(200, Inf]")
+
+for (id in subject_ids) {
+  curr_all_df <- merged_ripleys_df %>%
+    filter(subject_id == id)
+  curr_faceted_df <- merged_ripleys_facet_df %>%
+    filter(subject_id == id)
+  
+  print(unique(curr_all_df$subject_id))
+  
+  scan_list <- sort(unique(curr_all_df$org_scan))
+  
+  if(!identical(scan_list, sort(unique(curr_faceted_df$org_scan)))){
+    print("ERROR: different scan lists")
+  }
+
+  for (scan in scan_list) {
+    curr_all_scan <- curr_all_df %>%
+      filter(org_scan == scan)
+    curr_faceted_scan <- curr_faceted_df %>%
+      filter(org_scan == scan)
+    
+    print(unique(curr_all_scan$org_scan))
+    
+    plot_title <- paste(id, "-", scan, " L(t)", sep = "")
+    ggplot(curr_faceted_scan, aes(x = r, y = theo)) +  
+      #geom_ribbon(fill = "grey40", alpha = 0.65, aes(ymin = lo, ymax = hi)) +
+      geom_line(aes(y = lo), linetype = 3, size = 0.5, color = "red") +
+      geom_line(aes(y = hi), linetype = 3, size = 0.5, color = "red") +
+      geom_line(aes(y = obs), linewidth = 0.75, alpha = 0.8) +
+      facet_wrap(~ factor(group_name, facet_order), labeller = group_labels) +
+      geom_text(aes(x = -Inf, y = Inf, label = paste("n =", n), hjust = -0.1, vjust = 1.2)) +
+      geom_line(data = curr_all_scan, aes(y = obs), linewidth = 0.5, linetype = 2) +
+      geom_hline(yintercept = 0, size = 0.25) +
+      labs(x = "r",
+           y = "L(t)",
+           color = "Legend",
+           title = plot_title) +
+      theme_nolines +
+      theme(panel.grid.minor.x = element_line(linewidth = 0.2, linetype = 2)) #+
+      #coord_cartesian(ylim = c(-500, 1000))
+      
+      ggsave(paste("./plots/", id, "/spatial/ripleys/", id, "-", scan, "_L-plot.png", sep = ""))
+      
+      
+    
+  }
+}
+
+
+#compute proportion of values above/below significance threshold
+count_df <- merged_ripleys_facet_df %>%
+  group_by(group_name) %>%
+  summarize(sig_prop = sum(obs > hi | obs < lo) / n())
+
+count_mean_df <- merged_ripleys_df %>%
+  summarize(sig_prop = sum(obs > hi | obs < lo) / n(),
+            group_name = "all islets")
+
+count_df <- count_df %>%  
+  add_row(count_mean_df)
+
+col_order <- c("(10,40]", "(40,100]", "(100,200]", "(200, Inf]", "INS", "GCG", "SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST", "H", "B", "T", "all-islets")
+
+new_labels <- c("(-Inf,40]" = "(10,40]",
+                   "ins-neg gcg-neg sst-pos" = "SST",
+                   "ins-neg gcg-pos sst-neg" = "GCG",
+                   "ins-neg gcg-pos sst-pos" = "GCG SST",
+                   "ins-pos gcg-neg sst-neg" = "INS",
+                   "ins-pos gcg-neg sst-pos" = "INS SST",
+                   "ins-pos gcg-pos sst-neg" = "INS GCG",
+                   "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+
+#good ones
+count_df <- merged_ripleys_facet_df %>%
+  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
+  group_by(group_name, subject_id, org_scan) %>%
+  summarize(is_signif_sc = any(is_signif),
+            region = first(Region)) %>%
+  ungroup() %>% 
+  mutate(group_name = replace_values(group_name, from = names(new_labels), to = unname(new_labels)))
+
+prop_groups_df <- count_df %>%
+  group_by(group_name) %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n()) %>%
+  ungroup() 
+
+prop_groups_reg_df <- count_df %>%
+  group_by(group_name, region) %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n()) %>%
+  ungroup()
+  
+count_mean_df <- merged_ripleys_df %>%
+  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
+  group_by(subject_id, org_scan) %>%
+  summarize(is_signif_sc = any(is_signif),
+            region = first(Region),
+            group_name = "all islets") %>%
+  ungroup()
+
+prop_mean_df <- count_mean_df %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
+            group_name = "all islets")
+
+prop_reg_df <- count_mean_df %>%
+  group_by(region) %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
+            group_name = first(region)) %>%
+  ungroup() %>%
+  select(group_name, sig_prop)
+
+prop_groups_df <- rbind(prop_groups_df, prop_reg_df)
+prop_groups_df <- rbind(prop_groups_df, prop_mean_df)
+prop_groups_df <- prop_groups_df %>%
+  arrange(factor(group_name, levels = col_order))
+  
+write_csv(prop_groups_df, "./generated_data/merged/spatial/ripleys/significance-counts_ripleys.csv")
+
+```
+
+## Empty-space Function
+
+```{r f(t)}
+
+groups <- c("type_bin", "islet_species")
+
+f_df <- as.data.frame(matrix(nrow = 0, ncol = 7))
+colnames(f_df) <- c("r", "obs", "theo", "lo", "hi", "subject_id", "org_scan")
+
+f_faceted_df <- as.data.frame(matrix(nrow = 0, ncol = 9))
+colnames(f_faceted_df) <- c("r", "obs", "theo", "lo", "hi", "group_name", "group", "subject_id", "org_scan")
+
+for (id in subject_ids) {
+  
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- sort(unique(curr_subject_df$Original_Scan))  
+  
+  for (scan in scan_list) {
+    
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(paste(id, unique(curr_scan_df$Original_Scan), sep = "-"))
+    
+    #compute hull and r values
+    tissue_data <- get_tissue_data(curr_scan_df)
+    
+    r_max <- max(get_rmax(tissue_data))
+    print(r_max)
+    
+    #F(r) calculations for all islets in scan
+    curr_f_all_df <- envelope(tissue_data$ppp, Fest, rmax = r_max, correction = "km",
+                              global = TRUE, nsim = 99)
+    curr_f_all_df <- as.data.frame(curr_f_all_df) 
+    
+    curr_f_all_df$subject_id <- id
+    curr_f_all_df$org_scan <- scan
+    
+    f_df <- rbind(f_df, curr_f_all_df)
+    
+    #calculate F(r) for each subgroup in scan
+    for (group in groups) {
+      group_list <- unique(curr_scan_df[[group]])
+      
+      for (item in group_list) {
+        print(item)
+        curr_group_df <- subset(curr_scan_df, curr_scan_df[[group]] == item)
+        
+        tissue_data$ppp_sub <- ppp(x = curr_group_df$X, y = curr_group_df$Y, window = tissue_data$w)
+        
+        curr_f_vals <- envelope(tissue_data$ppp_sub, Fest, rmax = r_max, correction = "km",
+                 global = TRUE, nsim = 99)
+        
+        curr_f_vals <- as.data.frame(curr_f_vals)
+        
+        curr_f_vals$group_name <- group
+        curr_f_vals$group <- item
+        curr_f_vals$subject_id <- id
+        curr_f_vals$org_scan <- scan
+        
+        f_faceted_df <- rbind(f_faceted_df, curr_f_vals)
+      }
+      
+    }
+      
+    }
+  }
+
+
+
+
+write_csv(f_df, "./generated_data/merged/spatial/empty-space/f-all-islets.csv")
+write_csv(f_faceted_df, "./generated_data/merged/spatial/empty-space/f-faceted.csv")
+```
+
+F(t) Plotting
+
+```{r f(t) plotting}
+f_df <- read.csv("./generated_data/merged/spatial/empty-space/f-all-islets.csv")
+f_faceted_df <- read.csv("./generated_data/merged/spatial/empty-space/f-faceted.csv")
+
+group_labels <- as_labeller(c(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST",
+  "(-Inf,40]" = "<40",
+  "(40,100]" = "40-100",
+  "(100,200]" = "100-200",
+  "(200, Inf]" = ">200"))
+
+facet_order <- c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos", "(-Inf,40]", "(40,100]", "(100,200]", "(200, Inf]")
+
+norm_df <- f_df %>%
+  mutate(obs = obs - theo,
+         lo = lo - theo,
+         hi = hi - theo,
+         theo = theo - theo)
+  
+norm_faceted_df <- f_faceted_df %>%
+  mutate(obs = obs - theo,
+         lo = lo - theo,
+         hi = hi - theo,
+         theo = theo - theo)
+
+
+for (id in subject_ids) {
+  curr_all_df <- norm_df %>%
+    filter(subject_id == id)
+  curr_faceted_df <- norm_faceted_df %>%
+    filter(subject_id == id)
+  
+  print(unique(curr_all_df$subject_id))
+  
+  scan_list <- sort(unique(curr_all_df$org_scan))
+  
+  if(!identical(scan_list, sort(unique(curr_faceted_df$org_scan)))){
+    print("ERROR: different scan lists")
+  }
+
+  for (scan in scan_list) {
+    curr_all_scan <- curr_all_df %>%
+      filter(org_scan == scan)
+    curr_faceted_scan <- curr_faceted_df %>%
+      filter(org_scan == scan)
+    
+    print(unique(curr_all_scan$org_scan))
+      
+    ggplot(curr_faceted_scan, aes(x = r, y = obs)) + 
+      geom_line(aes(y = lo), linetype = "dotted", color = "red") +
+      geom_line(aes(y = hi), linetype = "dotted", color = "red") + 
+      geom_line() + 
+      geom_line(aes(y = theo), linetype = 2) + 
+      theme_nolines + 
+      facet_wrap(~ factor(group, facet_order), labeller = group_labels) +
+      theme(panel.grid.minor.x = element_line(linewidth = 0.2, linetype = 2))
+
+      ggsave(paste("./plots/", id, "/spatial/empty-space/", id, "-", scan, "_F-plot.png", sep = ""))
+      
+  }
+}
+
+col_order <- c("(10,40]", "(40,100]", "(100,200]", "(200, Inf]", "INS", "GCG", "SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST", "H", "B", "T", "all-islets")
+
+new_labels <- c("(-Inf,40]" = "(10,40]",
+                   "ins-neg gcg-neg sst-pos" = "SST",
+                   "ins-neg gcg-pos sst-neg" = "GCG",
+                   "ins-neg gcg-pos sst-pos" = "GCG SST",
+                   "ins-pos gcg-neg sst-neg" = "INS",
+                   "ins-pos gcg-neg sst-pos" = "INS SST",
+                   "ins-pos gcg-pos sst-neg" = "INS GCG",
+                   "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+    
+get_region_cutoff <- function(int_list) {
+  maximum <- max(int_list)
+  minimum <- min(int_list)
+  list_range <- maximum - minimum
+  
+  head_cut <- round(list_range / 5)
+  remainder <- maximum - head_cut
+  half <- floor(remainder / 2)
+  body_cut <- maximum - half
+  
+  list(head_range = c(minimum:(head_cut - 1)),
+       body_range = c(head_cut:(body_cut - 1)),
+       tail_range = c(body_cut:maximum)
+  )
+}
+
+f_reg_df <- as.data.frame(matrix(nrow = 0, ncol = 8))
+colnames(f_reg_df) <- c(colnames(f_df), "region")
+
+for (id in subject_ids) {
+  curr_subject_df <- subset(f_df, subject_id == id)
+  scan_list <- unique(curr_subject_df$org_scan)
+  cutoff_list <- get_region_cutoff(scan_list)
+  
+  curr_subject_df <- curr_subject_df %>%
+    mutate(region = case_when(
+      org_scan %in% cutoff_list$head_range ~ "H",
+      org_scan %in% cutoff_list$body_range ~ "B",
+      org_scan %in% cutoff_list$tail_range ~ "T"
+    ))
+  
+  f_reg_df <- rbind(f_reg_df, curr_subject_df)
+}
+
+#good ones
+count_df <- f_faceted_df %>%
+  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
+  group_by(group, subject_id, org_scan) %>%
+  summarize(is_signif_sc = any(is_signif)) %>%
+  ungroup() %>% 
+  mutate(group = replace_values(group, from = names(new_labels), to = unname(new_labels)))
+
+prop_groups_df <- count_df %>%
+  group_by(group) %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n()) %>%
+  ungroup() 
+  
+count_mean_df <- f_reg_df %>%
+  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
+  group_by(subject_id, org_scan) %>%
+  summarize(is_signif_sc = any(is_signif),
+            region = first(region),
+            group = "all islets") %>%
+  ungroup()
+
+prop_mean_df <- count_mean_df %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
+            group = "all islets")
+
+prop_reg_df <- count_mean_df %>%
+  group_by(region) %>%
+  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
+            group = first(region)) %>%
+  ungroup() %>%
+  select(group, sig_prop)
+
+prop_groups_df <- rbind(prop_groups_df, prop_reg_df)
+prop_groups_df <- rbind(prop_groups_df, prop_mean_df)
+prop_groups_df <- prop_groups_df %>%
+  arrange(factor(group, levels = col_order))
+  
+
+write_csv(prop_groups_df, "./generated_data/merged/spatial/empty-space/significance-counts_empty-space.csv")
+
+```
+
+## Border distance
+
+Border distances calculation
+
+```{r bdist}
+
+buffer_value <- 10
+
+col_names <- c("subject_id", "org_scan", "dist", "species", "type_bin")
+
+bdist_df <- as.data.frame(matrix(nrow = 0, ncol = length(col_names)))
+colnames(bdist_df) <- col_names
+
+for (id in subject_ids) {
+  
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  for (scan in scan_list) {
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(unique(curr_scan_df$Original_Scan))
+    
+    curr_dist_df <- as.data.frame(matrix(nrow = nrow(curr_scan_df), ncol = length(col_names)))
+    colnames(curr_dist_df) <- col_names
+    
+    #set up polygonal window
+    
+    tissue_data <- get_tissue_data(curr_scan_df)
+    dists <- bdist.points(tissue_data$ppp)
+    
+    print(unique(tissue_data$ppp$x == curr_scan_df$X))
+    
+    curr_dist_df$dist <- dists
+    curr_dist_df$species <- curr_scan_df$islet_species
+    curr_dist_df$type_bin <- curr_scan_df$type_bin
+    curr_dist_df$org_scan <- scan
+    curr_dist_df$subject_id <- id
+    
+    bdist_df <- rbind(bdist_df, curr_dist_df)
+  }
+  
+}
+
+write_csv(bdist_df, "./generated_data/merged/spatial/bdist/bdist.csv")
+
+```
+
+Border distance plotting
+
+```{r bdist plotting, fig.width = 20}
+bdist_df <- read.csv("./generated_data/merged/spatial/bdist/bdist.csv")
+
+# area_df <- whole_df %>%
+#   group_by(subject_id, Original_Scan) %>%
+#   summarize(t_area = area.owin(get_tissue_data(.data)$w))
+# 
+# get_curr_area <- function(sub_id, sc) {
+#   area <- area_df %>%
+#       filter(subject_id == sub_id, Original_Scan == sc) %>%
+#       pull(t_area)
+#   
+#   return(area)
+# }
+
+group_labels <- list(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+
+#comps <- combn(unique(bdist_df$species), 2, simplify = FALSE)
+
+bdist_scaled_df <- bdist_df %>%
+  group_by(subject_id, org_scan) %>%
+  mutate(norm_dist = scales::rescale(dist))
+
+scan_means_sp <- bdist_scaled_df %>%
+  group_by(subject_id, org_scan, species) %>%
+  summarize(mean_dist = mean(norm_dist))
+
+scan_means_type <- bdist_scaled_df %>%
+  group_by(subject_id, org_scan, type_bin) %>%
+  summarize(mean_dist = mean(norm_dist))
+
+subject_means_sp <- bdist_scaled_df %>%
+  group_by(subject_id, species) %>%
+  summarize(mean_dist = median(norm_dist))
+
+subject_means_type <- bdist_scaled_df %>%
+  group_by(subject_id, type_bin) %>%
+  summarize(mean_dist = median(norm_dist))
+
+subject_labels <- as_labeller(c(
+  "H95" = "1",
+  "H117" = "2",
+  "H127" = "3",
+  "H133" = "4",
+  "H135" = "5",
+  "H145" = "6",
+  "H154" = "7",
+  "H164" = "8",
+  "H68" = "9",
+  "H150" = "10"))
+
+ggplot(bdist_scaled_df, aes(x = norm_dist, color = factor(species, species_plotting$actual))) + 
+  stat_density(geom = "line", alpha = 0.75, position = "identity") + 
+  geom_vline(data = subject_means_sp, aes(xintercept = mean_dist, color = factor(species, species_plotting$actual)), linetype = 2, size = 0.5, alpha = 0.5) + 
+  #geom_beeswarm(aes(color = species), method = "compactswarm", priority = "density", corral = "gutter") + 
+  theme_nolines +
+  labs(x = "Scaled border distance",
+       y = "Value density",
+       color = "Islet species") + 
+  guides(color = "none", alpha = "none") + 
+  #scale_x_discrete(labels = group_labels) + 
+  scale_color_manual(values = palette.colors(7), labels = group_labels) + 
+  facet_wrap(~ factor(subject_id, subject_ids), nrow = 5, labeller = subject_labels)
+
+ggsave("./plots/merged/spatial/bdist/bdist-density.png", dpi = 600, height = 3.41, width = 6.48)
+
+ggplot(scan_means_sp, aes(x = factor(species, species_plotting$actual), y = mean_dist, fill = factor(species, species_plotting$actual))) +
+  geom_boxplot(outliers = FALSE) + 
+  geom_jitter(size = 0.5, alpha = 0.8, aes(fill = species), shape = 21) + 
+  labs(y = "Scaled border distance") +
+  guides(color = "none", fill = "none") + 
+#  geom_signif(comparisons = comps,
+#    map_signif_level = TRUE,
+#    step_increase = 0.1) + 
+  theme_nolines +
+  theme(axis.title.x = element_blank(),
+        axis.text.x = element_blank()) + 
+  scale_x_discrete(labels = group_labels) + 
+  scale_fill_manual(values = palette.colors(7), labels = group_labels) + 
+  facet_wrap(~ factor(subject_id, subject_ids), nrow = 2, labeller = subject_labels)
+
+ggsave("./plots/merged/spatial/bdist/bdist-boxplot.png", dpi = 600, width = 7.28, height = 2.5)
+
+mean_bdists <- bdist_scaled_df %>%
+  group_by(species) %>%
+  summarize(mean_dist = mean(norm_dist))
+
+ggplot(bdist_scaled_df, aes(x = norm_dist, color = factor(species, species_plotting$actual))) + 
+  geom_density(fill = NA) + 
+  geom_vline(data = mean_bdists, aes(xintercept = mean_dist, color = factor(species, species_plotting$actual)), linetype = 2) + 
+  labs(x = "Scaled border distance",
+       y = "Value density") +
+  guides(color = "none") + 
+  theme_nolines + 
+  scale_color_manual(values = palette.colors(7))
+ggsave("./plots/merged/spatial/bdist/all-islets_bdist.png", width = 7.28, height = 2.5, dpi = 600)
+
+```
+
+Manual Comp
+
+```{r}
+#H127-24
+
+#H135-23
+
+#H164-22
+
+```
+
+## Example figures
+
+```{r}
+merged_ripleys_facet_df <- read_csv("./generated_data/merged/spatial/ripleys/merged-faceted_ripleys.csv")
+f_faceted_df <- read.csv("./generated_data/merged/spatial/empty-space/f-faceted.csv")
+
+h_facet_df <- merged_ripleys_facet_df %>%
+  mutate(obs = obs - r,
+         theo = theo - r,
+         lo = lo - r,
+         hi = hi - r)
+
+norm_faceted_df <- f_faceted_df %>%
+  mutate(obs = obs - theo,
+         lo = lo - theo,
+         hi = hi - theo,
+         theo = theo - theo)
+
+h_plot <- list(geom_line(aes(y = lo), linetype = 3, size = 0.5, color = "red"),
+      geom_line(aes(y = hi), linetype = 3, linewidth = 0.5, color = "red"),
+      geom_line(aes(y = obs), linewidth = 0.75, alpha = 0.8),
+      #geom_text(aes(x = -Inf, y = Inf, label = paste("n =", n), hjust = -0.1, vjust = 1.2, size = 2.82)),
+      geom_hline(yintercept = 0, size = 0.25),
+      labs(x = "r",
+           y = "H(r)"),
+      theme_nolines,
+      guides(color = "none"))
+
+f_plot <- list(geom_line(aes(y = lo), linetype = "dotted", color = "red"),
+      geom_line(aes(y = hi), linetype = "dotted", color = "red"),
+      geom_line(),
+      geom_line(aes(y = theo), linetype = 2),
+      labs(x = "x",
+           y = "F(x)"),
+      guides(color = "none"),
+      scale_y_continuous(position = "right"),
+      theme_nolines)
+
+#niSSC figure
+h_ex_nissc <- h_facet_df %>%
+  filter(subject_id == "H127", org_scan == 5, group_name == "(-Inf,40]")
+
+f_ex_nissc <- norm_faceted_df %>%
+  filter(subject_id == "H127", org_scan == 5, group == "(-Inf,40]")
+
+ggplot(h_ex_nissc, aes(x = r, y = obs)) +
+  h_plot + 
+  labs(title = "niSSC | Subject 3-5")
+ggsave("./plots/manual/nissc-example_ripleys.png", width = 2.36, height = 1.84, dpi = 600)
+
+ggplot(f_ex_nissc, aes(x = r, y = obs)) + 
+  f_plot
+ggsave("./plots/manual/nissc-example_empty-space.png", width = 2.36, height = 1.84, dpi = 600)
+
+#tri figure
+h_ex_tri <- h_facet_df %>%
+  filter(subject_id == "H117", org_scan == 29, group_name == "ins-pos gcg-pos sst-pos")
+temp <- f_ex_tri
+
+f_ex_tri <- norm_faceted_df %>%
+  filter(subject_id == "H117", org_scan == 29, group == "ins-pos gcg-pos sst-pos")
+
+ggplot(h_ex_tri, aes(x = r, y = obs)) +
+  h_plot + 
+  labs(title = "INS-GCG-SST | Subject 2-29")
+ggsave("./plots/manual/tri-example_ripleys.png", width = 2.36, height = 1.84, dpi = 600)
+
+ggplot(f_ex_tri, aes(x = r, y = obs)) + 
+  f_plot
+ggsave("./plots/manual/tri-example_empty-space.png", width = 2.36, height = 1.84, dpi = 600)
+
+#40-100 figure
+h_ex_small <- h_facet_df %>%
+  filter(subject_id == "H145", org_scan == 12, group_name == "(40,100]")
+
+f_ex_small <- norm_faceted_df %>%
+  filter(subject_id == "H145", org_scan == 12, group == "(40,100]")
+
+
+
+ggplot(h_ex_small, aes(x = r, y = obs)) +
+  h_plot + 
+  labs(title = "40-100 | Subject 6, slice 12")
+ggsave("./plots/manual/small-example_ripleys.png", width = 2.36, height = 1.84, dpi = 600)
+
+ggplot(f_ex_small, aes(x = r, y = obs)) + 
+  f_plot
+ggsave("./plots/manual/small-example_empty-space.png", width = 2.36, height = 1.84, dpi = 600)
+
+#100-200 figure
+h_ex_med <- h_facet_df %>%
+  filter(subject_id == "H154", org_scan == 8, group_name == "(100,200]")
+
+f_ex_med <- norm_faceted_df %>%
+  filter(subject_id == "H154", org_scan == 8, group == "(100,200]")
+
+ggplot(h_ex_med, aes(x = r, y = obs)) +
+  h_plot + 
+  labs(title = "100-200 | Subject 7, slice 8")
+ggsave("./plots/manual/med-example_ripleys.png", width = 2.36, height = 1.84, dpi = 600)
+
+ggplot(f_ex_med, aes(x = r, y = obs)) + 
+  f_plot
+ggsave("./plots/manual/med-example_empty-space.png", width = 2.36, height = 1.84, dpi = 600)
+
+```
+

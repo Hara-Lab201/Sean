@@ -1,0 +1,339 @@
+---
+title: "Subsampling Tests"
+author: "Sean Dufault-Hunter"
+output: html_notebook
+---
+
+## Setup
+Loads all required packages, datatable and functions. 
+
+```{r setup}
+library(tidyverse)
+library(ggforce)
+library(plotly)
+library(ggbeeswarm)
+
+setwd("C:/Users/seandh/Documents/2d_panc")
+
+whole_df <- read_csv("./all_subjects.csv")
+
+get_nissc_prop <- function(df) {
+  curr <- df %>%
+    mutate(is_nissc = ifelse(ied < nissc_cutoff, "nissc", "islet")) %>%
+    group_by(subject_id, Original_Scan) %>%
+    count(is_nissc) %>%
+    mutate(total = sum(n)) %>%
+    filter(is_nissc == "nissc") %>%
+    summarize(nissc_prop = n / total, .groups = "drop_last")
+}
+
+
+get_nissc_hormone <- function(df) {
+  curr <- df %>%
+    mutate(is_nissc = ifelse(ied < nissc_cutoff, "nissc", "islet")) %>%
+    group_by(subject_id, Original_Scan) %>%
+    mutate(total_fluo = sum(`Fluorescent Area`)) %>%
+    filter(is_nissc == "nissc") %>%
+    summarize(nissc_prop = sum(`Fluorescent Area`) / first(total_fluo), .groups = "drop_last")
+}
+
+get_mono_prop <- function(df) {
+  curr <- df %>%
+    mutate(is_mono = ifelse(islet_species %in% c("ins-neg gcg-neg sst-pos", "ins-neg gcg-pos sst-neg", "ins-pos gcg-neg sst-neg"), "mono", "other")) %>%
+    group_by(subject_id, Original_Scan) %>%
+    mutate(total_count = n()) %>%
+    filter(is_mono == "mono") %>%
+    summarize(mono_prop = n() / first(total_count), .groups = "drop_last")
+}
+
+subject_ids <- c("H95", "H117", "H127", "H133", "H135", "H145", "H154", "H164", "H68", "H150")
+bin_breaks <- c(-Inf, 21, 30, 42, 60, 85, 120, 170, 241, 340, 480, Inf)
+bin_breaks_type <- c(-Inf, 40, 100, 200, Inf)
+
+nissc_cutoff <- 40
+
+theme_lines <- theme_classic() +
+  theme(panel.grid.major.y = element_line(linetype = 2), 
+        text = element_text(size = 8, family = "sans"))
+
+theme_nolines <- theme_classic() +
+  theme(text = element_text(size = 8, family = "sans"))
+
+group_labels <- as_labeller(c(
+  "H95" = "1",
+  "H117" = "2",
+  "H127" = "3",
+  "H133" = "4",
+  "H135" = "5",
+  "H145" = "6",
+  "H154" = "7",
+  "H164" = "8",
+  "H68" = "9",
+  "H150" = "10"))
+
+
+whole_df$ied_bin <- cut(whole_df$ied, breaks = bin_breaks)
+whole_df$type_bin <- cut(whole_df$ied, breaks = bin_breaks_type)
+```
+
+Section-level variance
+
+```{r, fig.width = 20, fig.height = 10}
+#nissc proportion
+whole_nissc_prop <- whole_df %>%
+  mutate(is_nissc = ifelse(ied < nissc_cutoff, "nissc", "islet")) %>%
+  group_by(subject_id, Original_Scan) %>%
+  count(is_nissc) %>%
+  mutate(total = sum(n)) %>%
+  filter(is_nissc == "nissc") %>%
+  summarize(nissc_prop = n / total) %>%
+  group_by(subject_id) %>%
+  summarize(nissc_mean = mean(nissc_prop),
+            nissc_median = median(nissc_prop))
+
+
+
+nissc_prop <- get_nissc_prop(whole_df)
+
+scan_plot <- list(geom_point(size = 0.5, stroke = 0.25, shape = 21, color = "black", fill = "black"),
+                  theme_nolines,
+                  facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2))
+
+
+for (id in subject_ids) { 
+  curr_mean <- whole_nissc_prop %>%
+    filter(subject_id == id) %>%
+    pull(nissc_mean)
+  
+  curr_emp <- nissc_prop %>%
+    filter(subject_id == id) %>%
+    group_by(Original_Scan) %>%
+    summarize(dif = nissc_prop - curr_mean) %>%
+    pull(dif)
+  print(max(curr_emp))
+  
+}
+
+ggplot(nissc_prop, aes(x = Original_Scan, y = nissc_prop)) +
+  geom_hline(data = whole_nissc_prop, aes(yintercept = nissc_mean), linetype = 2, linewidth = 0.25) +
+  geom_hline(data = whole_nissc_prop, aes(yintercept = nissc_median), linetype = "dotted", linewidth = 0.25, color = "red") +
+  scan_plot + 
+  labs(y = "Proportion of niSSC",
+       x = "Block number") + 
+  theme(axis.title.x = element_blank())
+ggsave("./plots/merged/subset/nissc-prop_by-scan.png", width = 3.32, height = 1.93, dpi = 600)
+
+#nissc hormone
+whole_nissc_hormone <- whole_df %>%
+  mutate(is_nissc = ifelse(ied < nissc_cutoff, "nissc", "islet")) %>%
+  group_by(subject_id, Original_Scan) %>%
+  mutate(total_fluo = sum(`Fluorescent Area`)) %>%
+  filter(is_nissc == "nissc") %>%
+  summarize(nissc_prop = sum(`Fluorescent Area`) / first(total_fluo)) %>%
+  group_by(subject_id) %>%
+  summarize(nissc_mean = mean(nissc_prop),
+            nissc_median = median(nissc_prop))
+
+nissc_hormone <- get_nissc_hormone(whole_df)
+
+for (id in subject_ids) { 
+  curr_mean <- whole_nissc_hormone %>%
+    filter(subject_id == id) %>%
+    pull(nissc_mean)
+  
+  curr_emp <- nissc_hormone %>%
+    filter(subject_id == id) %>%
+    group_by(Original_Scan) %>%
+    summarize(dif = nissc_prop - curr_mean) %>%
+    pull(dif)
+  print(max(curr_emp))
+  
+}
+
+
+
+ggplot(nissc_hormone, aes(x = Original_Scan, y = nissc_prop)) +
+  geom_hline(data = whole_nissc_hormone, aes(yintercept = nissc_mean), linetype = 2, linewidth = 0.25) +
+  geom_hline(data = whole_nissc_hormone, aes(yintercept = nissc_median), linetype = "dotted", linewidth = 0.25, color = "red") +
+  scan_plot + 
+  labs(y = "Proportion of hormone area in niSSC") + 
+  theme(axis.title.x = element_blank())
+
+ggsave("./plots/merged/subset/nissc-hormone_by-scan.png", width = 3.32, height = 1.93, dpi = 600)
+
+#monohormone proportion
+whole_mono_prop <- whole_df %>%
+  mutate(is_mono = ifelse(islet_species %in% c("ins-neg gcg-neg sst-pos", "ins-neg gcg-pos sst-neg", "ins-pos gcg-neg sst-neg"), "mono", "other")) %>%
+  group_by(subject_id, Original_Scan) %>%
+  mutate(total_count = n()) %>%
+  filter(is_mono == "mono") %>%
+  summarize(mono_prop = n() / first(total_count)) %>%
+  group_by(subject_id) %>%
+  summarize(mono_mean = mean(mono_prop),
+            mono_median = median(mono_prop))
+
+mono_prop <- get_mono_prop(whole_df)
+
+for (id in subject_ids) { 
+  curr_mean <- whole_mono_prop %>%
+    filter(subject_id == id) %>%
+    pull(mono_mean)
+  
+  curr_emp <- mono_prop %>%
+    filter(subject_id == id) %>%
+    group_by(Original_Scan) %>%
+    summarize(dif = mono_prop - curr_mean) %>%
+    pull(dif)
+  print(max(curr_emp))
+  
+}
+
+
+ggplot(mono_prop, aes(x = Original_Scan, y = mono_prop)) +
+  geom_hline(data = whole_mono_prop, aes(yintercept = mono_mean), linetype = 2, linewidth = 0.25) +
+  geom_hline(data = whole_mono_prop, aes(yintercept = mono_median), linetype = "dotted", linewidth = 0.25, color = "red") +
+  scan_plot + 
+  labs(x = "Slice number",
+       y = "Proportion of mono-hormone islets")
+
+ggsave("./plots/merged/subset/mono-prop_by-scan.png", width = 3.32, height = 1.93, dpi = 600)
+  
+
+```
+
+Subsampling of block
+
+```{r, fig.width = 20, fig.height = 10}
+set.seed(1)
+quartiles <- c(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+trials <- c(1:10)
+
+
+#calculate statistics of interest for each subset
+nissc_prop_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(nissc_prop_df) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+nissc_hormone_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(nissc_hormone_df) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+mono_prop_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(mono_prop_df) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+cat("Trial")
+for (i in trials) {
+  cat(paste(i, ", ", sep = ""))
+  for (prop in quartiles) {
+    if(prop == 1){
+      curr_quart_df <- whole_df
+    }else{
+      curr_quart_df <- whole_df %>%
+        group_by(subject_id, Original_Scan) %>%
+        slice_sample(prop = prop)
+    }
+    
+    #nissc proportion
+    curr_nissc_prop <- get_nissc_prop(curr_quart_df)
+    curr_nissc_prop$quartile <- prop
+    
+    nissc_prop_df <- rbind(nissc_prop_df, curr_nissc_prop)
+    
+    #nissc hormone
+    curr_nissc_hormone <- get_nissc_hormone(curr_quart_df)
+    curr_nissc_hormone$quartile <- prop
+    
+    nissc_hormone_df <- rbind(nissc_hormone_df, curr_nissc_hormone)
+    
+    #monohormone proportion
+    curr_mono_prop <- get_mono_prop(curr_quart_df)
+    curr_mono_prop$quartile <- prop
+    
+    mono_prop_df <- rbind(mono_prop_df, curr_mono_prop)
+  }
+}
+
+#calculate difference between subset and parameter 
+nissc_prop_diffs <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(nissc_prop_diffs) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+nissc_hormone_diffs <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(nissc_hormone_diffs) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+mono_prop_diffs <- as.data.frame(matrix(nrow = 0, ncol = 4))
+colnames(mono_prop_diffs) <- c("subject_id", "Original_Scan", "nissc_prop", "quartile")
+
+for (id in subject_ids) {
+  nissc_prop_subject <- subset(nissc_prop_df, subject_id == id)
+  scan_list <- unique(nissc_prop_subject$Original_Scan)
+  print(id)
+  
+  nissc_hormone_subject <- subset(nissc_hormone_df, subject_id == id)
+  
+  mono_prop_subject <- subset(mono_prop_df, subject_id == id)
+  
+  for(scan in scan_list){
+    print(scan)
+    nissc_prop_scan <- subset(nissc_prop_subject, Original_Scan == scan)
+    nissc_prop_mean <- as.double(unique(subset(nissc_prop_scan, quartile == 1, select = nissc_prop)))
+    
+    nissc_hormone_scan <- subset(nissc_hormone_subject, Original_Scan == scan)
+    nissc_hormone_mean <- as.double(unique(subset(nissc_hormone_scan, quartile == 1, select = nissc_prop)))
+    
+    mono_prop_scan <- subset(mono_prop_subject, Original_Scan == scan)
+    mono_prop_mean <- as.double(unique(subset(mono_prop_scan, quartile == 1, select = mono_prop)))
+    
+    nissc_prop_scan$nissc_prop <- nissc_prop_scan$nissc_prop - nissc_prop_mean
+    nissc_hormone_scan$nissc_prop <- nissc_hormone_scan$nissc_prop - nissc_hormone_mean
+    mono_prop_scan$mono_prop <- mono_prop_scan$mono_prop - mono_prop_mean
+    
+    nissc_prop_diffs <- rbind(nissc_prop_diffs, nissc_prop_scan)
+    nissc_hormone_diffs <- rbind(nissc_hormone_diffs, nissc_hormone_scan)
+    mono_prop_diffs <- rbind(mono_prop_diffs, mono_prop_scan)
+    
+  }
+}
+
+subset_plot <- list(geom_beeswarm(priority = "density", corral = "wrap", size = 0.25, stroke = 0), 
+  geom_hline(yintercept = 0, linetype = 2, linewidth = 0.25), 
+  facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2),
+  guides(color = "none"),
+  scale_color_viridis_c(),
+  theme_nolines)
+
+#plot differences 
+ggplot(subset(nissc_prop_diffs, quartile != 1), aes(x = factor(quartile), y = nissc_prop, color = Original_Scan)) + 
+  subset_plot +
+  labs(y = "Difference from slice mean") + 
+  theme(axis.title.x = element_blank()) + 
+  scale_x_discrete(breaks = c(0.1, 0.5, 0.9))
+
+ggsave("./plots/merged/subset/nissc-prop_mean-diffs.png", width = 3.32, height = 1.93, dpi = 600)
+
+ggplot(subset(nissc_hormone_diffs, quartile != 1), aes(x = factor(quartile), y = nissc_prop, color = Original_Scan)) + 
+  subset_plot + 
+  labs(y = "Difference from slice mean") + 
+  theme(axis.title.x = element_blank()) + 
+  scale_x_discrete(breaks = c(0.1, 0.5, 0.9))
+
+ggsave("./plots/merged/subset/nissc-hormone_mean-diffs.png", width = 3.32, height = 1.93, dpi = 600)
+
+ggplot(subset(mono_prop_diffs, quartile != 1), aes(x = factor(quartile), y = mono_prop, color = Original_Scan)) + 
+  subset_plot +
+  labs(x = "Proportion of islets in subset", 
+       y = "Distance from slice mean") + 
+  scale_x_discrete(breaks = c(0.1, 0.5, 0.9))
+
+ggsave("./plots/merged/subset/mono-prop_mean-diffs.png", width = 3.32, height = 1.93, dpi = 600)
+
+# ggplot(subset(nissc_prop_diffs, quartile != 1), aes(x = factor(quartile), y = nissc_prop)) + 
+#   geom_violin(linewidth = 0.25) +
+#   #geom_beeswarm(priority = "density", corral = "wrap", size = 0.25, stroke = 0) + 
+#   geom_hline(yintercept = 0, linetype = 2, linewidth = 0.25) + 
+#   facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2) +
+#   #guides(color = "none") +
+#   #scale_color_viridis_c(),
+#   theme_nolines
+# 
+# ggsave("./temp.png", width = 3.32, heigh = 1.93, dpi = 600)
+
+```
+

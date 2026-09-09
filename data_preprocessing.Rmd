@@ -1,0 +1,150 @@
+---
+title: "Preprocessing"
+author: "Sean Dufault-Hunter"
+output: html_notebook
+---
+
+##Setup
+Loads all required packages and functions.
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(plotly)
+library(htmlwidgets)
+
+setwd("C:/Users/seandh/Documents/2d_panc")
+#curr_data <- read_excel("./merged_files/H135_merged.xlsx", sheet = 1)
+
+sub_ids <- c("H68", "H95", "H117", "H127", "H133", "H135", "H145", "H150", "H154", "H164")
+
+bad_cols <- c("XM", "YM", "Perim.", "BX", "BY", "Width", "Height", "Circ.", "FeretX", "FeretY", "FeretAngle", "MinFeret", "AR", "Round", "Solidity")
+ied_thresh <- 10
+ied_max <- 500
+hormone_thresh <- 40
+ied_nissc_thresh <- 40
+
+test_sum_columns <- function(df, cols_to_sum, target_col) {
+    
+    subset_df = df[, names(df) %in% cols_to_sum]
+
+    expected <- rowSums(subset_df)
+    
+    stopifnot(target_col %in% names(df))
+    
+    stopifnot(all(df[target_col] == expected))
+  }
+
+```
+
+##Preprocessing
+
+Merging was necessary as files were organized by donor. General process is as follows:
+  1) Import donor dataframe
+  2) Sum fluorescence of INS, GCG and SST channels into total fluorescent area
+  3) Compute IED, organize into bins
+  4) Add "species" data by checking hormone area in each islet
+    i) Islets not marked as positive for any hormones were culled, assumed to be artifacts (n = 7)
+  5) Basic visualizations are plotted to check data
+  6) Treated dataframes are merged into one table, saved
+```{r preprocessing}
+merged_data <- data.frame()
+
+for (id in sub_ids) { 
+ 
+  curr_data <- read_excel(paste("./merged_files/", id, "_merged.xlsx", sep = ""), sheet = 1)
+  head(curr_data)
+
+  #Preprocessing
+  
+  curr_data <- curr_data[, !names(curr_data) %in% bad_cols]
+  curr_data$`Fluorescent Area` <- rowSums(curr_data[, c("Beta", "Alpha", "Delta")])
+  
+  test_sum_columns(curr_data, c("Beta", "Alpha", "Delta"), "Fluorescent Area")
+  
+  ied_vals <-  2 * sqrt(curr_data$`Area`/pi)
+  bin_vals <- floor(log2(curr_data$`Area`/170))
+  
+  is_ins <- curr_data$Beta > hormone_thresh
+  is_gcg <- curr_data$Alpha > hormone_thresh
+  is_sst <- curr_data$Delta > hormone_thresh
+  
+  
+  curr_data$ied <- ied_vals
+  curr_data$size_bin <- bin_vals
+  
+  curr_data$ins_fraction <- curr_data$Beta / curr_data$`Fluorescent Area`
+  curr_data$gcg_fraction <- curr_data$Alpha / curr_data$`Fluorescent Area`
+  curr_data$sst_fraction <- curr_data$Delta / curr_data$`Fluorescent Area`
+  
+  set.seed(1)
+  islet_sp <- sample(letters, nrow(curr_data), TRUE)
+  
+  
+  for (i in 1:nrow(curr_data)){
+    
+    species_tag = ""
+    
+    #ins tag
+    if(is_ins[i]){
+      species_tag <- paste("ins-pos", species_tag, sep = "")
+    }else{
+      species_tag <- paste("ins-neg", species_tag, sep = "")
+    }
+    
+    #gcg tag
+    if(is_gcg[i]){
+      species_tag <- paste(species_tag, "gcg-pos")
+    }else{
+      species_tag <- paste(species_tag, "gcg-neg")
+    }
+    
+    #sst tag
+    if(is_sst[i]){
+      species_tag <- paste(species_tag, "sst-pos")
+    }else{
+      species_tag <- paste(species_tag, "sst-neg")
+    }
+    
+    islet_sp[i] = species_tag
+  }
+  
+  curr_data$islet_species <- islet_sp
+  
+  curr_data <- curr_data[curr_data$ied > ied_thresh & curr_data$ied < ied_max,]
+  
+  curr_data <- curr_data[curr_data$islet_species != "ins-neg gcg-neg sst-neg", ]
+
+  #plot building
+  curr_data$area_diff <- curr_data$Area - curr_data$`Fluorescent Area`
+  
+  diff_plot <- ggplot(curr_data, aes(x = area_diff, fill = size_bin)) +
+    geom_histogram(binwidth = 10000) + 
+    ggtitle(paste("Area - Fluorescent Area", " | ", id, sep = ""))
+   
+  bin_scan_plot <- ggplot(data = curr_data) +
+    geom_bar(mapping = aes(x = factor(size_bin), fill = "blue")) +
+    facet_grid(. ~ Original_Scan) +
+    ggtitle(paste("Bin vs Scan #", " | ", id, sep = ""))
+    
+  nissc_scan_plot <- ggplot(data = subset(curr_data, size_bin < 2)) +
+    geom_bar(mapping = aes(x = factor(size_bin), fill ="red")) +
+    facet_grid(. ~ Original_Scan) +
+    ggtitle(paste("niSSC Count vs Scan #", " | ", id, sep = ""))
+  
+  species_size_plot <- ggplot(curr_data, aes(x = factor(size_bin), fill = islet_species)) +
+    geom_bar(position = "fill") +
+    facet_grid(. ~ Region) +
+    ggtitle(paste("Species Proportion vs Bin Size", " | ", id, sep = ""))
+    
+  
+  
+  merged_data <- rbind(merged_data, curr_data)
+  
+}
+
+write_csv(merged_data, "./all_subjects.csv")
+
+```
+
+

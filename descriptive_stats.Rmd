@@ -1,0 +1,1688 @@
+---
+title: "Non-spatial, descriptive statistics"
+author: "Sean Dufault-Hunter"
+output: html_notebook
+---
+
+## Setup
+Loads all required packages, datatable and functions. 
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(ggforce)
+library(plotly)
+library(sf)
+library(spatstat)
+library(htmlwidgets)
+#library(vegan)
+library(gghighlight)
+library(ggbeeswarm)
+library(cowplot)
+library(ggbreak)
+library(ggsignif)
+
+setwd("C:/Users/seandh/Documents/2d_panc")
+
+whole_df <- read_csv("./all_subjects.csv")
+panc_areas_df <- read_excel("./slice_areas.xlsx")
+
+subject_ids <- c("H95", "H117", "H127", "H133", "H135", "H145", "H154", "H164", "H68", "H150")
+
+buffer_value <- 500
+
+get_true_area <- function(df, id, scan) {
+  true_area <- df[df$id == paste(id, scan, sep = "-"), ]
+  return(as.numeric(true_area[2]))
+}
+
+get_tissue_data <- function(df) {
+    scan_pts <- st_as_sf(data.frame(x = df$X, y = df$Y), coords = c("x", "y"))
+    tissue_hull <- st_concave_hull(st_union(scan_pts), method = "concaveman", 0.5)
+    tissue_hull_dilated <- st_buffer(tissue_hull, buffer_value)
+    
+    W <- as.owin(tissue_hull_dilated)
+    
+    curr_scan_pp <- ppp(df$X, df$Y, window = W)
+    
+    return(list(hull = tissue_hull_dilated, ppp = curr_scan_pp, w = W)) 
+}
+
+get_total_proportion <- function(df, bin) {
+  
+  hormones <- c("Beta", "Alpha", "Delta")
+  total_prop_temp <- as.data.frame(matrix(ncol = 4, nrow = 0))
+  
+  for (hormone in hormones) {
+    print(hormone)
+    total_hormone <- sum(df[[hormone]])
+    
+    curr_total_prop <- df %>%
+      group_by(.data[[bin]]) %>%
+      summarise(hormone_sum = sum(.data[[hormone]])) %>%
+      mutate(hormone_prop = hormone_sum / total_hormone,
+             hormone_type = hormone)
+    names(total_prop_temp) <- names(curr_total_prop)
+    total_prop_temp <- merge(total_prop_temp, curr_total_prop, all = TRUE)
+  } 
+  colnames(total_prop_temp)[1] <- "bin"
+  total_prop_temp$bin_type <- bin
+  return(total_prop_temp)
+}
+
+get_region_proportion <- function(df, bin) {
+  
+  hormones <- c("Beta", "Alpha", "Delta")
+  regional_prop <- as.data.frame(matrix(ncol = 6, nrow = 0))
+  
+  for (hormone in hormones) {
+    regional_total <- df %>%
+      group_by(Region) %>%
+      summarise(regional_hormone = sum(.data[[hormone]])) 
+    
+    bin_total <- df %>%
+      group_by(Region, .data[[bin]]) %>%
+      summarise(bin_hormone = sum(.data[[hormone]]))
+    
+    curr_regional_prop <- bin_total %>%
+      left_join(regional_total, by = "Region") %>%
+      mutate(hormone_prop = bin_hormone / regional_hormone,
+             hormone_type = hormone)
+    
+    names(regional_prop) <-  names(curr_regional_prop)
+    regional_prop <- merge(regional_prop, curr_regional_prop, all = TRUE)
+  }
+  colnames(regional_prop)[2] <- "bin"
+  regional_prop$bin_type <- bin
+  return(regional_prop)
+}
+
+get_makeup <- function(df, bin) {
+  makeup_df <- as.data.frame(matrix(ncol = 4, nrow = 0))
+  
+  #ins
+  new_df <- df %>%
+  group_by(subject_id, .data[[bin]]) %>%
+  summarize(hormone_prop = mean(ins_fraction),
+          hormone = "INS")
+  makeup_df <- rbind(makeup_df, new_df)
+  
+  #gcg
+  new_df <- df %>%
+  group_by(subject_id, .data[[bin]]) %>%
+  summarize(hormone_prop = mean(gcg_fraction),
+          hormone = "GCG")
+  makeup_df <- rbind(makeup_df, new_df)
+  
+  #sst
+  new_df <- df %>%
+  group_by(subject_id, .data[[bin]]) %>%
+  summarize(hormone_prop = mean(sst_fraction),
+          hormone = "SST")
+  makeup_df <- rbind(makeup_df, new_df)
+  
+}
+
+get_frequency_table <- function(df, bin, regional = FALSE) {
+  
+  if(!regional) {
+    frequency_dist <- df %>%
+      group_by(subject_id) %>%
+      mutate(total_islet = n()) %>%
+      group_by(subject_id, .data[[bin]]) %>%
+      summarize(bin_count = n(),
+                total_islet = first(total_islet)) %>%
+      transmute(bin_prop = bin_count / total_islet,
+                bin = .data[[bin]]) %>%
+      group_by(bin) %>%
+      summarize(average_prop = mean(bin_prop),
+                sd_prop = sd(bin_prop)
+      )
+  }else {
+    frequency_dist <- df %>%
+      group_by(subject_id, Region) %>%
+      mutate(region_total = n()) %>%
+      group_by(subject_id, Region, .data[[bin]]) %>%
+      summarize(bin_count = n(),
+                region_total = first(region_total)) %>%
+      transmute(bin_prop = bin_count / region_total,
+                region = first(Region),
+                bin = .data[[bin]]) %>%
+      group_by(Region, bin) %>%
+      summarize(average_prop = mean(bin_prop),
+                sd_prop = sd(bin_prop)
+      )
+  }
+    return(frequency_dist)
+}
+
+  
+bin_breaks <- c(-Inf, 21, 30, 42, 60, 85, 120, 170, 241, 340, 480, Inf)
+bin_breaks_type <- c(-Inf, 40, 100, 200, Inf)
+ordered_bins <- list(ied = c("(-Inf,21]", "(21,30]", "(30,42]", "(42,60]", "(60,85]", "(85,120]", "(120,170]", "(170,241]", "(241,340]", "(340,480]", "(480, Inf]"),
+                     type = c("(-Inf,40]", "(40,100]", "(100,200]", "(200, Inf]"))
+
+
+hormone_colors <- c("ins" = "#009E73", "Beta" = "#009E73", "INS" = "#009E73", "gcg" = "#D55E00", "Alpha" = "#D55E00", "GCG" = "#D55E00", "sst" = "#CC79A7", "Delta" = "#CC79A7",  "SST" = "#CC79A7", "total" = "black")
+hormone_labels <- c("INS", "GCG", "SST")
+hormone_order <- c("Beta", "Alpha", "Delta")
+
+region_colors <- c("H" = "#88CCEE", "B" = "#CC6677", "T" = "#117733")
+common_colors <- c("color_one" = "#FFC20A", "color_two" = "#0C7BDC")
+common_colors_val <- c("#FFC20A", "#0C7BDC")
+
+fill_shapes <- c(21, 22, 24)
+
+theme_lines <- theme_classic() +
+  theme(panel.grid.major.y = element_line(linetype = 2, linewidth = 0.25), 
+        text = element_text(size = 8, family = "sans"))
+
+theme_nolines <- theme_classic() +
+  theme(text = element_text(size = 8, family = "sans"))
+
+theme_nissc <- theme_classic() + 
+  theme(axis.title.x = element_blank(),
+        panel.grid.major.y = element_line(linetype = 2, linewidth = 0.25),
+        text = element_text(size = 8, family = "sans"))
+
+group_labels <- as_labeller(c(
+  "H95" = "1",
+  "H117" = "2",
+  "H127" = "3",
+  "H133" = "4",
+  "H135" = "5",
+  "H145" = "6",
+  "H154" = "7",
+  "H164" = "8",
+  "H68" = "9",
+  "H150" = "10"))
+
+nissc_cutoff <- 40
+
+species_plotting <- list(
+  actual = c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos"),
+  label = c("INS", "GCG","SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST")
+)
+
+species_map <- list(names = c("ins-pos gcg-neg sst-neg" = "INS",
+                    "ins-neg gcg-pos sst-neg" = "GCG", 
+                    "ins-neg gcg-neg sst-pos" = "SST",
+                    "ins-pos gcg-pos sst-neg" = "INS GCG",
+                    "ins-pos gcg-neg sst-pos" = "INS SST",
+                    "ins-neg gcg-pos sst-pos" = "GCG SST",
+                    "ins-pos gcg-pos sst-pos" = "INS GCG SST"),
+                    colors = c("ins-pos gcg-neg sst-neg" = palette.colors()[1],
+                    "ins-neg gcg-pos sst-neg" = palette.colors()[2], 
+                    "ins-neg gcg-neg sst-pos" = palette.colors()[3],
+                    "ins-pos gcg-pos sst-neg" = palette.colors()[4],
+                    "ins-pos gcg-neg sst-pos" = palette.colors()[5],
+                    "ins-neg gcg-pos sst-pos" = palette.colors()[6],
+                    "ins-pos gcg-pos sst-pos" = palette.colors()[7]))
+
+
+
+whole_df$ied_bin <- cut(whole_df$ied, breaks = bin_breaks)
+whole_df$type_bin <- cut(whole_df$ied, breaks = bin_breaks_type)
+
+```
+
+## Scatter Plots
+Generates a set of scatter plots for each slice. Each point is scaled to the effective diameter of its respective islet. A 3D scatter plot is also generated for each subject with the slice number serving as the effective z coordinate. 
+
+Lines used to generate examples for Supplementary figure 1 are also included. 
+```{r scatter plots, fig.width = 20, fig.height = 10}
+for (id in subject_ids) {
+  
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  curr <- plot_ly(curr_subject_df, x = ~X, y = ~Y, z = ~Original_Scan, size = ~Area, color = ~factor(islet_species, species_plotting$actual), colors = palette.colors(n = 7)) %>%
+    hide_legend()
+  
+  print(curr)
+  
+  curr_subject_df$ier <- curr_subject_df$ied / 2
+
+  for (scan in scan_list) {
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    print(unique(curr_scan_df$Original_Scan))
+    
+    tissue_data <- get_tissue_data(curr_scan_df)
+    
+    curr <- ggplot() + 
+      geom_sf(data = tissue_data$hull, fill = NA, color = "red") +
+      geom_circle(data = curr_scan_df, aes(x0 = X, y0 = Y, r = ier, fill = factor(islet_species, species_plotting$actual), color = islet_species), colour = NA) +
+      labs(x = "x",
+           y = "y",
+           fill = "Islet Species",
+           title = paste(id, "-", scan, sep = "")) + 
+      scale_fill_manual(values = species_map$colors,
+                        labels = species_map$names) +
+      guides(color = "none") + 
+      theme_nolines 
+    
+    #print(curr)
+    ggsave(paste("./plots/", id, "/descriptive/scatter/to-scale/", id, "-", scan, "_scatter.png", sep = ""))
+    
+  }
+  
+}
+
+
+
+#ripleys K/empty-space function visualization
+method_df <- whole_df %>%
+  filter(subject_id == "H127", Original_Scan == 24, islet_species == "ins-pos gcg-neg sst-neg")
+
+tissue_data <- get_tissue_data(method_df)
+
+ggplot() +
+  geom_sf(data = tissue_data$hull, fill = NA, color = "black") +
+  geom_circle(data = method_df, aes(x0 = X, y0 = Y, r = 300), fill = common_colors_val[2], color = common_colors_val[2], alpha = 0.1, linewidth = 0.25) +
+  geom_point(data = method_df, aes(x = X, y = Y), size = 0.25, stroke = 0) +
+  theme_nolines +
+  labs(title = "r = 300\u00b5m") + 
+  scale_x_continuous(breaks = c(0, 15000)) +
+  scale_y_continuous(breaks = c(0, 25000)) + 
+  theme(axis.title = element_blank())
+
+ggsave("./plots/manual/ripleys-method-300.png", dpi = 600, width = 1.48, height = 3)
+
+ggplot() +
+  geom_sf(data = tissue_data$hull, fill = NA, color = "black") +
+  geom_circle(data = method_df, aes(x0 = X, y0 = Y, r = 1000), fill = common_colors_val[2], color = common_colors_val[2], alpha = 0.1, linewidth = 0.25) +
+  geom_point(data = method_df, aes(x = X, y = Y), size = 0.25, stroke = 0) +
+  theme_nolines +
+  labs(title = "r = 1000\u00b5m") + 
+  scale_x_continuous(breaks = c(0, 15000)) +
+  scale_y_continuous(breaks = c(0, 25000)) + 
+  theme(axis.title = element_blank())
+
+ggsave("./plots/manual/ripleys-method-1000.png", dpi = 600, width = 1.48, height = 3)
+
+ggplot() +
+  geom_sf(data = tissue_data$hull, fill = NA, color = "black") +
+  geom_circle(data = method_df, aes(x0 = X, y0 = Y, r = 3000), fill = common_colors_val[2], color = common_colors_val[2], alpha = 0.1, linewidth = 0.25) +
+  geom_point(data = method_df, aes(x = X, y = Y), size = 0.25, stroke = 0) +
+  theme_nolines +
+  labs(title = "r = 3000\u00b5m") + 
+  scale_x_continuous(breaks = c(0, 15000)) +
+  scale_y_continuous(breaks = c(0, 25000)) + 
+  theme(axis.title = element_blank())
+
+ggsave("./plots/manual/ripleys-method-3000.png", dpi = 600, width = 1.48, height = 3)
+
+
+#H&E example figure
+for_he <- subset(whole_df, subject_id == "H164" & Original_Scan == 26) %>%
+  mutate(ier = ied / 2)
+
+he_ppp <- get_tissue_data(for_he)
+marks(he_ppp$ppp) <- for_he$ier
+
+he_ppp$ppp <- rotate(he_ppp$ppp)
+he_plot <- as.data.frame(he_ppp$ppp) %>%
+  filter(marks >= 20)
+
+ggplot(he_plot, aes(x0 = x, y0 = y)) + 
+    geom_circle(aes(r = marks)) +
+    #guides(color = "none") +
+    theme(axis.title = element_blank()) + 
+    theme_nolines +
+    coord_fixed(ratio = 1, xlim = c(-25000, -22800), ylim = c(10750, 12200))
+
+ggsave("./plots/h&e-ref_164-26.png", width = 3.34, height = 2.14, dpi = 600)
+
+
+#scatter example figure
+tissue_data <- get_tissue_data(for_he)
+ggplot(for_he) + 
+  geom_sf(data = tissue_data$hull, fill = NA, color = "black", linetype = 2) +
+      geom_circle(data = for_he, aes(x0 = X, y0 = Y, r = ier, fill = factor(islet_species, species_plotting$actual), color = islet_species), colour = NA) +
+  labs(x = "x",
+       y = "y") + 
+  scale_fill_manual(values = species_map$colors,
+                        labels = species_map$names) +
+  guides(color = "none", fill = "none") + 
+  theme_nolines + 
+  theme(axis.title = element_blank()) + 
+  scale_x_continuous(breaks = c(0, 20000)) + 
+  scale_y_continuous(breaks = c(0, 30000))
+
+ggsave("./plots/manual/scatter-example.png", height = 2.65, width = 3, dpi = 600)
+```
+## Area proportions
+
+Organization of fluorescent area into islet populations (described in data_preprocessing.Rmd) is quantified. Proportions are further divided by region.
+```{r proportion, fig.width = 20, fig.height = 6}
+
+merged_total_prop_df <- as.data.frame(matrix(ncol = 7, nrow = 0))
+merged_region_prop_df <- as.data.frame(matrix(ncol = 8, nrow = 0))
+
+for (id in subject_ids) {
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  #proportion calculation against total
+  
+  #nisscs
+  total_prop_nissc <- as.data.frame(matrix(ncol = 4, nrow = 0))
+  
+  for (hormone in c("Beta", "Alpha", "Delta")) {
+    print(hormone)
+    total_hormone <- sum(curr_subject_df[[hormone]])
+    
+    curr_total_prop <- curr_subject_df %>%
+      group_by(is_nissc = ied < nissc_cutoff) %>%
+      summarise(hormone_sum = sum(.data[[hormone]])) %>%
+      mutate(hormone_prop = hormone_sum / total_hormone,
+             hormone_type = hormone)
+    names(total_prop_nissc) <- names(curr_total_prop)
+    total_prop_nissc <- merge(total_prop_nissc, curr_total_prop, all = TRUE)
+  } 
+  
+  colnames(total_prop_nissc)[1] <- "bin"
+  total_prop_nissc$bin <- as.character(total_prop_nissc$bin)
+  total_prop_nissc$bin_type <- "is_nissc"
+  
+  #bins
+  total_prop <- list(ied = get_total_proportion(curr_subject_df, "ied_bin"), 
+                  type = get_total_proportion(curr_subject_df, "type_bin"),
+                  species = get_total_proportion(curr_subject_df, "islet_species"),
+                  region = get_total_proportion(curr_subject_df, "Region"),
+                  nissc = total_prop_nissc
+                  )
+  
+  total_prop_df <- as.data.frame(matrix(ncol = 6, nrow = 0))
+  colnames(total_prop_df) <- colnames(total_prop$ied)
+  
+  for (df in total_prop) {
+    total_prop_df <- rbind(total_prop_df, df)
+  }
+  
+  total_prop_df$subject_id <- id
+  colnames(merged_total_prop_df) <- colnames(total_prop_df)
+  
+  
+  
+  merged_total_prop_df <- rbind(merged_total_prop_df, total_prop_df)
+  
+  #proportion calculations against region
+  #nissc
+  regional_prop_nissc <- as.data.frame(matrix(ncol = 6, nrow = 0))
+  
+  for (hormone in c("Beta", "Alpha", "Delta")) {
+    regional_total <- curr_subject_df %>%
+      group_by(Region) %>%
+      summarise(regional_hormone = sum(.data[[hormone]])) 
+    
+    bin_total <- curr_subject_df %>%
+      group_by(Region, is_nissc = ied < nissc_cutoff) %>%
+      summarise(bin_hormone = sum(.data[[hormone]]))
+    
+    curr_regional_prop <- bin_total %>%
+      left_join(regional_total, by = "Region") %>%
+      mutate(hormone_prop = bin_hormone / regional_hormone,
+             hormone_type = hormone)
+    
+    names(regional_prop_nissc) <-  names(curr_regional_prop)
+    regional_prop_nissc <- merge(regional_prop_nissc, curr_regional_prop, all = TRUE)
+  }
+  
+  colnames(regional_prop_nissc)[2] <- "bin"
+  regional_prop_nissc$bin <- as.character(regional_prop_nissc$bin)
+  regional_prop_nissc$bin_type <- "is_nissc"
+  
+  #bins
+  region_prop <- list(ied = get_region_proportion(curr_subject_df, "ied_bin"),
+                   type = get_region_proportion(curr_subject_df, "type_bin"),
+                   species = get_region_proportion(curr_subject_df, "islet_species")
+                   )
+  region_prop$nissc <- regional_prop_nissc
+  
+  region_prop_df <- as.data.frame(matrix(ncol = 7, nrow = 0))
+  colnames(region_prop_df) <- colnames(region_prop$ied)
+  
+  for (df in region_prop) {
+    region_prop_df <- rbind(region_prop_df, df)
+  }
+
+  region_prop_df$subject_id <- id
+  colnames(merged_region_prop_df) <- colnames(region_prop_df)
+  
+  merged_region_prop_df <- rbind(merged_region_prop_df, region_prop_df)
+
+  print(region_prop_df)
+  
+  write.csv(total_prop_df, paste("./generated_data/", id, "/descriptive/", id, "-total-proportions.csv", sep = ""))
+  write.csv(region_prop_df, paste("./generated_data/", id, "/descriptive/", id, "-regional-proportions.csv", sep = ""))
+
+}
+
+write.csv(merged_total_prop_df, "./generated_data/merged/descriptive/merged_total-proportions.csv")
+write.csv(merged_region_prop_df, "./generated_data/merged/descriptive/merged_regional-proportions.csv")
+
+```
+
+This chunk is devoted to plotting the tables generated in the previous chunk. Script sections used to generate the legends are commented out. The final part of the script computes and pltos the per-islet composition values. Lines used to generate Supplementary table 1 are commented out. 
+```{r prop plotting, fig.width = 20, fig.height = 6}
+total_prop_df <- read_csv("./generated_data/merged/descriptive/merged_total-proportions.csv")
+region_prop_df <- read_csv("./generated_data/merged/descriptive/merged_regional-proportions.csv")
+
+total <- as.data.frame(matrix(nrow = 0, ncol = 6))
+for(id in subject_ids) {
+  curr <- test %>%
+    filter(subject_id == id) %>%
+    get_total_proportion("ied_bin")
+  curr$subject_id <- id
+  colnames(total) <- colnames(curr)
+  total <- rbind(total, curr)
+}
+
+#plot hormone proportion of total area
+total_prop_plot <- list(geom_boxplot(outlier.shape = NA, linewidth = 0.25),
+  geom_jitter(alpha = 0.8, aes(shape = factor(hormone_type, hormone_order)), position = position_jitterdodge(), size = 0.5, stroke = 0.25),
+  #facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2),
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels),
+  scale_shape_manual(values = fill_shapes, labels = hormone_labels),
+  theme_lines,
+  guides(shape = "none", fill = "none"))
+
+#ied bin
+ggplot(subset(total_prop_df, bin_type == "ied_bin"), aes(x = factor(bin, ordered_bins$ied), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "IED",
+       y = "% of total hormone area", 
+       fill = "Hormone",
+       shape = "Hormone")
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/ied-bin_props.png", width = 6.98, height = 2.65, dpi = 600)
+
+#trihormone by ied
+ggplot(total, aes(x = factor(bin, ordered_bins$ied), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "IED",
+       y = "% of total hormone area", 
+       fill = "Hormone",
+       shape = "Hormone")
+
+#for_legend <- ggplot(subset(total_prop_df, bin_type == "ied_bin"), aes(x = factor(bin, ordered_bins$ied), y = hormone_prop, fill = #factor(hormone_type, hormone_order))) +
+#  total_prop_plot + 
+#  labs(x = "IED",
+#       y = "% of total hormone area", 
+#       fill = "Hormone",
+#       shape = "Hormone") 
+#legend <- get_legend(for_legend)
+#ggdraw(legend)
+#ggsave("./hormone_legend.png", width = 5, height = 10, dpi = 400)
+
+#type bin
+ggplot(subset(total_prop_df, bin_type == "type_bin"), aes(x = factor(bin, ordered_bins$type), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "IED",
+       y = "% of total hormone area", 
+       fill = "Hormone")
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/type-bin_props.png", width = 3.32, height = 2.51, dpi = 600)
+
+#nissc 
+ggplot(subset(total_prop_df, bin_type == "is_nissc"), aes(x = factor(bin, c("TRUE", "FALSE")), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(y = "% of total hormone area", 
+       fill = "Hormone") +
+  scale_x_discrete(labels = c("NiSSC", "Islets")) + 
+  theme_nissc
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/nissc_props.png", width = 10, height = 10, dpi = 400)
+
+region_means <- whole_df %>%
+  group_by(subject_id) %>%
+  mutate(total_fluo = sum(`Fluorescent Area`)) %>%
+  group_by(subject_id, Region) %>%
+  summarize(regional_prop = sum(`Fluorescent Area`) / first(total_fluo))
+  
+#region
+ggplot(subset(total_prop_df, bin_type == "Region"), aes(x = factor(bin, c("H", "B", "T")), y = hormone_prop)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.25, aes(fill = factor(hormone_type, hormone_order))) + 
+  geom_jitter(alpha = 0.8, aes(shape = factor(hormone_type, hormone_order), fill = factor(hormone_type, hormone_order)), position = position_jitterdodge(), size = 0.5, stroke = 0.25) +
+  stat_summary(data = region_means, fun = "mean", geom = "point", shape = 18, aes(x = Region, y = regional_prop, fill = "total")) + 
+  geom_signif(data = region_means, aes(x = Region, y = regional_prop), comparisons = list(c("H", "B"), c("H", "T"), c("B", "T")),
+              map_signif_level = TRUE,
+              y_position = c(0.5, 0.7, 0.8),
+              textsize = 2) +
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels) +
+  scale_shape_manual(values = fill_shapes, labels = hormone_labels) +
+  theme_lines +
+  guides(shape = "none", fill = "none") + 
+  labs(x = "Region",
+       y = "% of total hormone area", 
+       fill = "Hormone") 
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/region-hormone_props.png", width = 1.68, height = 2.51, dpi = 600)
+
+#species
+ggplot(subset(total_prop_df, bin_type == "islet_species"), aes(x = factor(bin, species_plotting$actual), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "Islet hormone positivity",
+       y = "% of total hormone area", 
+       fill = "Hormone") +
+  scale_x_discrete(labels = species_plotting$label) + 
+  theme_nolines +
+  #scale_y_break(c(0.25, 0.6), symbol = "slash") + 
+  guides(fill = "none") 
+
+ggsave("./plots/merged/descriptive/proportions/of-total/other/species-hormone-no-legend_props.png", width = 7.01, height = 2.51, dpi = 600)
+
+#mono-hormone islets
+mono_hormones = c("ins-neg gcg-pos sst-neg", "ins-pos gcg-neg sst-neg", "ins-neg gcg-neg sst-pos")
+
+ggplot(subset(total_prop_df, bin %in% mono_hormones), aes(x = factor(bin, species_plotting$actual), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "Islet hormone positivity",
+       y = "% of total hormone area", 
+       fill = "Hormone") +
+  scale_x_discrete(labels = species_plotting$label) + 
+  theme_nolines +
+  #scale_y_break(c(0.25, 0.6), symbol = "slash") + 
+  guides(fill = "none") 
+
+# ggplot(subset(total_prop_df, bin_type == "islet_species"), aes(x = factor(bin, species_plotting$actual), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+#  total_prop_plot +
+#  labs(x = "Islet hormone positivity",
+#       y = "% of total hormone area",
+#       fill = "Hormone") +
+#  scale_x_discrete(labels = species_plotting$label) +
+#  theme_nolines +
+#  guides(fill = "none") +
+#  theme(text = element_text(size = 18)) +
+#  scale_y_break(c(0.25, 0.6), symbol = "slash")
+
+
+
+#subject-by-subject
+scan_prop_plot <- list(geom_boxplot(outlier.shape = NA, linewidth = 0.25),
+  geom_jitter(alpha = 0.8, aes(shape = factor(hormone, c("INS", "GCG", "SST"))), position = position_jitterdodge(), size = 0.5, stroke = 0.25),
+  facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2),
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels),
+  scale_shape_manual(values = fill_shapes, labels = hormone_labels),
+  theme_nolines,
+  guides(shape = "none", fill = "none"))
+
+#type bin
+scan_prop_type_df <- whole_df %>%
+  group_by(subject_id, Original_Scan) %>%
+  mutate(total_gcg = sum(Alpha),
+         total_ins = sum(Beta),
+         total_sst = sum(Delta)) %>%
+  group_by(subject_id, Original_Scan, type_bin) %>%
+  summarize(GCG = sum(Alpha) / first(total_gcg),
+            INS = sum(Beta) / first(total_ins),
+            SST = sum(Delta) / first(total_sst)) %>%
+  ungroup() %>%
+  pivot_longer(cols = c(GCG, INS, SST),
+               names_to = "hormone",
+               values_to = "hormone_prop")
+
+ggplot(scan_prop_type_df, aes(x = factor(type_bin, ordered_bins$type), y = hormone_prop, fill = factor(hormone, c("INS", "GCG", "SST")))) +
+  scan_prop_plot + 
+  labs(x = "IED",
+       y = "% of total hormone area", 
+       fill = "Hormone") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("./plots/merged/supplement/faceted-type-area.png", width = 7, height = 3.1, dpi = 600)
+  
+
+#species
+scan_prop_sp_df <- whole_df %>%
+  group_by(subject_id, Original_Scan) %>%
+  mutate(total_gcg = sum(Alpha),
+         total_ins = sum(Beta),
+         total_sst = sum(Delta)) %>%
+  group_by(subject_id, Original_Scan, islet_species) %>%
+  summarize(GCG = sum(Alpha) / first(total_gcg),
+            INS = sum(Beta) / first(total_ins),
+            SST = sum(Delta) / first(total_sst)) %>%
+  ungroup() %>%
+  pivot_longer(cols = c(GCG, INS, SST),
+               names_to = "hormone",
+               values_to = "hormone_prop")
+
+ggplot(scan_prop_sp_df, aes(x = factor(islet_species, species_plotting$actual), y = hormone_prop, fill = factor(hormone, hormone_labels))) +
+  scan_prop_plot + 
+  labs(x = "Islet subpopulation",
+       y = "% of total hormone area", 
+       fill = "Hormone") + 
+  scale_x_discrete(labels = species_plotting$label) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("./plots/merged/supplement/faceted-species-area.png", width = 7, height = 3.1, dpi = 600)
+
+
+#plot hormone proportion of regional area
+#ied bin
+ggplot(subset(region_prop_df, bin_type == "ied_bin"), aes(x = factor(bin, ordered_bins$ied), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot +
+  labs(x = "IED",
+       y = "% of regional hormone area", 
+       fill = "Hormone") +
+  facet_wrap(~ factor(Region, c("H", "B", "T")))
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/by-ied-regional_props.png", width = 20, height = 10, dpi = 400)
+
+#type bin
+ggplot(subset(region_prop_df, bin_type == "type_bin"), aes(x = factor(bin, ordered_bins$type), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "IED",
+       y = "% of regional hormone area", 
+       fill = "Hormone") +
+  facet_wrap(~ factor(Region, c("H", "B", "T"))) +
+  guides(fill = "none") 
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/by-type-regional-no-legend_props.png", width = 7.01, height = 2.51, dpi = 600)
+
+#nissc 
+ggplot(subset(region_prop_df, bin_type == "is_nissc"), aes(x = factor(bin, c("TRUE", "FALSE")), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(y = "% of regional hormone area", 
+       fill = "Hormone") +
+  scale_x_discrete(labels = c("NiSSC", "Islets")) + 
+  theme_nissc +
+  facet_wrap(~ factor(Region, c("H", "B", "T")))
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/nissc-regional_props.png", width = 20, height = 10, dpi = 400)
+
+
+#species
+ggplot(subset(region_prop_df, bin_type == "islet_species"), aes(x = factor(bin, species_plotting$actual), y = hormone_prop, fill = factor(hormone_type, hormone_order))) +
+  total_prop_plot + 
+  labs(x = "Islet hormone positivity",
+       y = "% of total hormone area", 
+       fill = "Hormone") +
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels) +
+  scale_x_discrete(labels = species_plotting$label) + 
+  facet_wrap(~ factor(Region, c("H", "B", "T"))) 
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/species-hormone-regional_props.png", width = 7.01, height = 2.51, dpi = 600)
+
+#per-islet calculations
+#nissc
+islet_makeup_nissc <- as.data.frame(matrix(nrow = 0, ncol = 4))
+#ins
+temp_df <- whole_df %>%
+  group_by(subject_id, is_nissc = ied < nissc_cutoff) %>%
+  summarize(hormone_prop = mean(ins_fraction),
+            hormone = "INS")
+islet_makeup_nissc <- rbind(islet_makeup_nissc, temp_df)
+#gcg
+temp_df <- whole_df %>%
+  group_by(subject_id, is_nissc = ied < nissc_cutoff) %>%
+  summarize(hormone_prop = mean(gcg_fraction),
+            hormone = "GCG")
+islet_makeup_nissc <- rbind(islet_makeup_nissc, temp_df)
+#sst
+temp_df <- whole_df %>%
+  group_by(subject_id, is_nissc = ied < nissc_cutoff) %>%
+  summarize(hormone_prop = mean(sst_fraction),
+            hormone = "SST")
+islet_makeup_nissc <- rbind(islet_makeup_nissc, temp_df)
+
+#bins
+binned_makeup <- list(ied = get_makeup(whole_df, "ied_bin"),
+                      type = get_makeup(whole_df, "type_bin"),
+                      species = get_makeup(whole_df, "islet_species"),
+                      region = get_makeup(whole_df, "Region"))
+
+binned_means <- map(binned_makeup, function(df) df %>% group_by(hormone, df[[2]]) %>% summarize(mean_prop = mean(hormone_prop)))
+
+temp <- binned_makeup$ied %>%
+  mutate(subject_id = recode(subject_id, !!!group_labels))
+
+write_csv(temp, "./temp.csv")
+                                                                                
+#per-islet plotting 
+per_islet_plot <- list(geom_boxplot(outlier.shape = NA, linewidth = 0.25),
+  geom_jitter(alpha = 0.8, aes(shape = factor(hormone, hormone_labels)), position = position_jitterdodge(), size = 0.5, stroke = 0.25),
+  #facet_wrap(~ factor(subject_id, subject_ids), labeller = group_labels, nrow = 2),
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels),
+  scale_shape_manual(values = fill_shapes),
+  guides(shape = "none"),
+  labs(y = "Per-islet hormone proportion"),
+  theme_nolines)
+
+#nissc
+ggplot(islet_makeup_nissc, aes(x = factor(is_nissc, c(TRUE, FALSE)), y = hormone_prop, fill = factor(hormone, hormone_labels))) +
+  per_islet_plot + 
+  theme_nissc +
+  scale_x_discrete(labels = c("NiSSC", "Islet"))
+
+ggsave("./plots/merged/descriptive/proportions/per-islet/nissc_per-islet.png", width = 10, height = 10, dpi = 400)
+
+#ied
+ggplot(binned_makeup$ied, aes(x = factor(ied_bin, ordered_bins$ied), y = hormone_prop, fill = factor(hormone, hormone_labels))) + 
+  per_islet_plot +  
+  geom_path(data = binned_means$ied, aes(x = factor(`df[[2]]`, ordered_bins$ied), y = mean_prop, color = hormone, group = hormone), linewidth = 0.75, alpha = 0.25) + 
+  labs(x = "IED",
+       y = "Per-islet hormone proportion", 
+       fill = "Hormone",
+       color = "Hormone") + 
+  scale_color_manual(values = hormone_colors, labels = hormone_labels) +
+  guides(fill = "none", color = "none") #+
+  #gghighlight(subject_id == "none") + 
+  #geom_jitter(data = subset(binned_makeup$ied, subject_id == "H154"), alpha = 0.8, aes(shape = factor(hormone, hormone_labels)), position = position_jitterdodge(), size = 3)
+
+#ggsave("./plots/merged/descriptive/proportions/per-islet/per-subject_ied_per-islet.png", width = 20, height = 10, dpi = 400)
+#ggsave("./plots/H154/outlier.png", width = 20, height = 10, dpi = 400)
+ggsave("./plots/merged/descriptive/proportions/per-islet/ied-no-legend_per-islet.png", width = 5.22, height = 1.98, dpi = 600)
+
+#type
+ggplot(binned_makeup$type, aes(x = factor(type_bin, ordered_bins$type), y = hormone_prop, fill = factor(hormone, hormone_labels))) + 
+  per_islet_plot + 
+  geom_path(data = binned_means$type, aes(x = factor(`df[[2]]`, ordered_bins$type), y = mean_prop, color = hormone, group = hormone), linewidth = 0.75, alpha = 0.25) + 
+  labs(x = "IED",
+       y = "Per-islet hormone proportion", 
+       fill = "Hormone",
+       color = "Hormone") + 
+  scale_color_manual(values = hormone_colors, labels = hormone_labels)
+
+ggsave("./plots/merged/descriptive/proportions/per-islet/type_per-islet.png", width = 20, height = 10, dpi = 400)
+
+#region
+ggplot(binned_makeup$region, aes(x = factor(Region, c("H", "B", "T")), y = hormone_prop, fill = factor(hormone, hormone_labels))) +
+  per_islet_plot + 
+  labs(x = "Region") + 
+  guides(fill = "none", color = "none")
+
+ggsave("./plots/merged/descriptive/proportions/per-islet/region-no-legend_per-islet.png", width = 2.52, height = 1.98, dpi = 600)
+                                                                                
+#species
+ggplot(subset(binned_makeup$species, islet_species %in% species_plotting$actual[-(1:3)]), aes(x = factor(islet_species, species_plotting$actual[-(1:3)]), y = hormone_prop, fill = factor(hormone, hormone_labels))) + 
+  per_islet_plot + 
+  labs(x = "Islet hormone positivity",
+       y = "Per-islet hormone proportion", 
+       fill = "Hormone") + 
+  guides(fill = "none", color = "none") + 
+  scale_x_discrete(labels = species_plotting$label[-(1:3)])
+
+ggsave("./plots/merged/descriptive/proportions/per-islet/species_per-islet.png", width = 2.52, height = 1.98, dpi = 600)
+
+#for_table <- binned_makeup$ied %>%
+#  group_by(ied_bin, hormone) %>%
+#  summarize(mean_prop = mean(hormone_prop),
+#            sd_prop = sd(hormone_prop)) %>%
+#  pivot_wider(id_cols = ied_bin,
+#              names_from = hormone,
+#              values_from = c(mean_prop, sd_prop))
+#write_csv(for_table, "./temp.csv")
+```
+
+Linear regression is calculated and plotted. ggpubr is unloaded after use due to conflicts. 
+
+```{r regression plots}
+
+library(ggpubr)
+
+mono_hormones = c("ins-neg gcg-pos sst-neg", "ins-pos gcg-neg sst-neg", "ins-neg gcg-neg sst-pos")
+
+no_nissc.df <- whole_df %>%
+  filter(ied > 40)
+
+prop_plots <- list(facet_wrap(~ factor(subject_id, subject_ids), nrow = 2, labeller = group_labels),      
+  stat_regline_equation(label.x = 100, label.y = 1.5, hjust = 0.25, vjust = 1, size = 2),
+  stat_cor(label.x = 100, hjust = 0.25, label.y = 1.15, size = 2),
+  guides(color = "none"),
+  labs(x = "IED",
+       color = "Block number"),
+  scale_color_viridis_c(),
+  theme_nolines,
+  theme(axis.title.x = element_blank()))
+
+#sorted by subject
+ggscatter(subset(no_nissc.df, !(islet_species %in% mono_hormones)), x = "ied", y = "gcg_fraction", 
+          shape = 19, 
+          size = 0.5,
+          alpha = 0.2, 
+          color = "Original_Scan",
+          add = "reg.line",
+          add.params = list(color = "black", linetype = 2, size = 0.25)) +
+  prop_plots + 
+  #guides(color = "none") + 
+  labs(y = "GCG fraction")
+ggsave("./plots/merged/supplement/gcg-correlation.png", width = 6.96, height = 2.71, dpi = 600)
+
+ggscatter(subset(no_nissc.df, !(islet_species %in% mono_hormones)), x = "ied", y = "ins_fraction", 
+          shape = 19, 
+          alpha = 0.2,
+          size = 0.5, 
+          color = "Original_Scan",
+          add = "reg.line",
+          add.params = list(color = "black", linetype = 2, size = 0.25)) +
+  prop_plots + 
+  labs(y = "INS fraction")
+ggsave("./plots/merged/supplement/ins-correlation.png", width = 6.96, height = 2.71, dpi = 600)
+
+ggscatter(subset(no_nissc.df, !(islet_species %in% mono_hormones)), x = "ied", y = "sst_fraction", 
+          shape = 19, 
+          alpha = 0.2, 
+          size = 0.5,
+          color = "Original_Scan",
+          add = "reg.line",
+          add.params = list(color = "black", linetype = 2, size = 0.25)) +
+  prop_plots + 
+
+  labs(y = "SST fraction")
+ggsave("./plots/merged/supplement/sst-correlation.png", width = 6.96, height = 2.71, dpi = 600)
+
+#all subjects
+per_prop.df <- subset(whole_df, !(islet_species %in% mono_hormones)) %>%
+  filter(subject_id != "H154") %>% #outlier subject
+  select(subject_id, ied, ins_fraction, gcg_fraction, sst_fraction) %>%
+  pivot_longer(cols = !c(ied, subject_id),
+               names_to = "hormone",
+               values_to = "prop")
+
+per_prop_large.df <- subset(large_islets.df, !(islet_species %in% mono_hormones)) %>%
+  filter(subject_id != "H154") %>%
+  select(subject_id, ied, ins_fraction, gcg_fraction, sst_fraction) %>%
+  pivot_longer(cols = !c(ied, subject_id),
+               names_to = "hormone",
+               values_to = "prop")
+
+ggscatter(subset(per_prop.df, ied >= 40), x = "ied", y = "prop",
+          shape = 19,
+          alpha = 0.2,
+          size = 0.5,
+          color = "subject_id",
+          add = "reg.line",
+          add.params = list(color = "black", linetype = 2, size = 0.5)) +
+  facet_wrap(~ factor(hormone, c("ins_fraction", "gcg_fraction", "sst_fraction"))) + 
+  stat_regline_equation(label.x = 100, label.y = 1.5, vjust = 1, size = 2.5) + 
+  stat_cor(label.x = 100, label.y = 1.25, size = 2.5) +
+  guides(color = "none") +
+  labs(x = "IED",
+       color = "Block number") + 
+  scale_color_viridis_d() + 
+  theme_nolines
+
+ggsave("./plots/merged/supplement/all-islets-correlation.png", width = 5.38, height = 2.24, dpi = 600)
+
+#for_legend <- ggscatter(subset(whole_df, !(islet_species %in% mono_hormones)), x = "ied", y = "ins_fraction", 
+#          shape = 19, 
+#          alpha = 0.2, 
+#          color = "Original_Scan",
+#          add = "reg.line",
+#          add.params = list(color = "black", linetype = 2)) +
+#  prop_plots + 
+#  labs(y = "INS fraction")
+
+#legend <- get_legend(for_legend)
+#ggdraw(legend)
+#ggsave("./correlation_legend.png", width = 5, height = 10, dpi = 400)
+
+detach("package:ggpubr", unload = TRUE)
+
+#standard error predictions
+fractions <- c("ins_fraction", "gcg_fraction", "sst_fraction")
+ied_vals <- c(100, 150, 200, 250)
+
+no_nissc.df <- whole_df %>%
+  filter(ied > 40, subject_id != "H154") 
+
+for (horm in fractions) {
+  curr_lm <- lm(get(horm) ~ ied,  data = subset(no_nissc.df, !(islet_species %in% mono_hormones)))
+  prediction_list <- predict(curr_lm, data.frame(ied = ied_vals), interval = "confidence", se.fit = TRUE)
+  print(horm)
+  print(prediction_list$fit)
+  print(prediction_list$se.fit)
+}
+```
+
+
+## Scale Plotting
+
+IED and logarea are calculated and plotted. Proportions are further divided by region. 2 bin sets are used (type and ied), with type serving as a wider, "nissc, small, medium, large" bin and ied directly copying previous literature bins (**citation needed).
+
+```{r scale plotting, fig.width = 20, fig.height = 6}
+# calculation & plotting of total frequency tables
+
+#log2 area  
+frequency_dist_logarea <- whole_df %>%
+  group_by(subject_id) %>%
+  mutate(log_area = floor(log2(Area)),
+            total_islet = n()) %>%
+  group_by(subject_id, log_area) %>%
+  summarize(bin_count = n(), 
+            total_count = first(total_islet)) %>%
+  transmute(bin_prop = bin_count / total_count,
+            bin = log_area) %>%
+  group_by(bin) %>%
+  summarize(average_prop = mean(bin_prop),
+            sd_prop = sd(bin_prop))
+
+ggplot(frequency_dist_logarea, aes(x = bin, y = average_prop)) +
+  geom_line(color = common_colors_val[2], size = 1.5) +
+  geom_point(color = common_colors_val[2], size = 2.5) +
+  geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop), alpha = 0.25, fill = common_colors_val[2]) +
+  labs(x = "Log2 islet area",
+       y = "% of islets") + 
+  scale_x_continuous(breaks = c(8:17)) +
+  theme_nolines
+
+#ied
+frequency_dist_ied <- get_frequency_table(whole_df, "ied_bin")
+
+ggplot(frequency_dist_ied, aes(x = bin, y = average_prop, group = 1)) +
+  geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop), alpha = 0.5, fill = "grey") +
+  geom_line(color = "black", size = 0.25) +
+  geom_point(color = "black", size = 0.5) +
+  labs(x = "IED",
+       y = "% of islets") +
+  scale_x_discrete() +
+  theme_nolines
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/size-dist-ied_props.png", width = 6.86, height = 2.23, dpi = 600)
+
+
+#type
+frequency_dist_type <- get_frequency_table(whole_df, "type_bin")
+ 
+ggplot(frequency_dist_type, aes(x = bin, y = average_prop, group = 1)) +
+  geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop), alpha = 0.5, fill = "grey") +
+  geom_line(color = "black", size = 0.25) +
+  geom_point(color = "black", size = 0.5) +
+  labs(x = "IED",
+       y = "% of islets") +
+  scale_x_discrete() +
+  theme_nolines
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/size-dist-type_props.png", width = 5.07, height = 2.23, dpi = 600)
+
+#regional frequency calculations & plotting
+#log2 area
+frequency_dist_region_logarea <- whole_df %>%
+  group_by(subject_id, Region) %>%
+  mutate(log_area = floor(log2(Area)),
+            region_total = n()) %>%
+  group_by(subject_id, Region, log_area) %>%
+  summarize(bin_count = n(), 
+            region_total = first(region_total)) %>%
+  transmute(bin_prop = bin_count / region_total,
+            bin = log_area) %>%
+  group_by(Region, bin) %>%
+  summarize(average_prop = mean(bin_prop),
+            sd_prop = sd(bin_prop))
+
+frequency_dist_region_logarea %>%
+  mutate() %>%
+  ggplot(aes(x = factor(bin), y = average_prop, group = 1)) +
+    geom_line(aes(color = Region), size = 1.5) +
+    geom_point(aes(color = Region), size = 2.5) +
+    geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop, fill = Region), alpha = 0.5) +
+    labs(x = "Log2 islet area",
+         y = "% of region islets") + 
+    scale_x_discrete() +
+    theme_nolines + 
+    facet_wrap(~factor(Region, c("H", "B", "T"))) + 
+    scale_color_manual(values = region_colors) +
+    scale_fill_manual(values = region_colors) + 
+    guides(color = "none", fill = "none")
+
+#ied
+frequency_dist_region_ied <- get_frequency_table(whole_df, "ied_bin", TRUE)
+
+frequency_dist_region_ied %>%
+  mutate() %>%
+  ggplot(aes(x = bin, y = average_prop, group = 1)) +
+    geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop, fill = Region), alpha = 0.5) +
+    geom_line(aes(color = Region), size = 0.25) +
+    geom_point(aes(color = Region), size = 0.5) +
+    labs(x = "IED bin",
+         y = "% of region islets") + 
+    #scale_x_discrete(labels = 1:11) +
+    theme_nolines +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) + 
+    facet_wrap(~factor(Region, c("H", "B", "T"))) + 
+    scale_color_manual(values = region_colors) +
+    scale_fill_manual(values = region_colors) + 
+    guides(color = "none", fill = "none")
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/size-dist-regional_props.png", width = 6.8, height = 2.22, dpi = 600)
+
+#type
+frequency_dist_region_type <- get_frequency_table(whole_df, "type_bin", TRUE)
+
+frequency_dist_region_type %>%
+  mutate() %>%
+  ggplot(aes(x = bin, y = average_prop, group = 1)) +
+    geom_line(aes(color = Region), size = 1.5) +
+    geom_point(aes(color = Region), size = 2.5) +
+    geom_ribbon(aes(ymin = average_prop - sd_prop, ymax = average_prop + sd_prop, fill = Region), alpha = 0.5) +
+    labs(x = "IED",
+         y = "% of region islets") +
+    scale_x_discrete() +
+    theme_nolines +
+    facet_wrap(~factor(Region, c("H", "B", "T"))) + 
+    scale_color_manual(values = region_colors) +
+    scale_fill_manual(values = region_colors) +
+    guides(color = "none", fill = "none")
+
+
+print(median(whole_df$ied))
+print(mean(whole_df$ied))
+print(sd(whole_df$ied))
+```
+
+## Diversity Calculations
+
+These computations ended up being unused in the final paper, as they were unecessarily confusing to readers. The intention of computing Simpson's J is to examine whether relative frequencies of species vary throughout the pancreas. 
+
+```{r diversity}
+
+J_scan_df <- as.data.frame(matrix(nrow = 0, ncol = 4))
+J_region_df <- as.data.frame(matrix(nrow = 0, ncol = 3))
+#colnames(J_scan_df) <- c("J", "scan", "id")
+
+
+for (id in subject_ids) {
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  
+  #diversity of each scan
+  freq_table_scan <- unique(curr_subject_df %>%
+    group_by(Original_Scan) %>%
+    transmute(`ins+gcg+sst+` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-pos sst-pos"]),
+              `ins+gcg+sst-` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-pos sst-neg"]),
+              `ins+gcg-sst-` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-neg sst-neg"]),
+              `ins-gcg+sst-` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-pos sst-neg"]),
+              `ins-gcg+sst+` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-pos sst-pos"]),
+              `ins-gcg-sst+` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-neg sst-pos"]),
+              `ins+gcg-sst+` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-neg sst-pos"]),
+              region_tag = .data$Region
+              ) 
+  )
+  
+  
+  S_vect <- specnumber(freq_table_scan)
+  
+  J_table <- as.data.frame(diversity(subset(freq_table_scan, select = -c(region_tag))) / log(S_vect))
+  colnames(J_table) <- "J"
+  J_table$scan <- scan_list
+  J_table$subject_id <- id
+  J_table$region <- freq_table_scan$region_tag
+  
+  J_scan_df <- rbind(J_scan_df, J_table)  
+  
+  #diversity of each region
+  freq_table_region <- unique(curr_subject_df %>%
+    group_by(Region) %>%
+    transmute(`ins+gcg+sst+` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-pos sst-pos"]),
+              `ins+gcg+sst-` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-pos sst-neg"]),
+              `ins+gcg-sst-` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-neg sst-neg"]),
+              `ins-gcg+sst-` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-pos sst-neg"]),
+              `ins-gcg+sst+` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-pos sst-pos"]),
+              `ins-gcg-sst+` = length(.data$islet_species[.data$islet_species == "ins-neg gcg-neg sst-pos"]),
+              `ins+gcg-sst+` = length(.data$islet_species[.data$islet_species == "ins-pos gcg-neg sst-pos"]),
+              ) 
+  )
+  
+  
+  S_vect <- specnumber(freq_table_region)
+  
+  J_table <- as.data.frame(diversity(subset(freq_table_region, select = -Region)) / log(S_vect))
+  colnames(J_table) <- "J"
+  J_table$subject_id <- id
+  J_table$region <- freq_table_region$Region
+  
+  J_region_df <- rbind(J_region_df, J_table)  
+  
+  
+}
+
+write_csv(J_region_df, "./generated_data/merged/descriptive/all-regional-evenness.csv")
+write_csv(J_scan_df, "./generated_data/merged/descriptive/by-scan-evenness.csv")
+```
+
+This chunk plots the evenness statistic computed in the previous chunk. Plots are divided by both region and slice. 
+
+```{r even plot}
+by_scan_even <- read.csv("./generated_data/merged/descriptive/by-scan-evenness.csv")
+by_region_even <- read.csv("./generated_data/merged/descriptive/by-scan-evenness.csv")
+
+regional_avgs <- by_region_even %>%
+  group_by(subject_id, region) %>%
+  summarize(mean_J = mean(J))
+
+ggplot(regional_avgs, aes(x = factor(region, c("H", "B", "T")), y = mean_J, fill = factor(region, c("H", "B", "T")))) +
+  geom_boxplot(outliers = FALSE) +
+  stat_summary(fun = "mean", geom = "point", shape = 4, size = 4) +
+  geom_jitter(shape = 21, alpha = 0.8) + 
+  theme_nolines +
+  labs(x = "Region",
+       y = "Mean evenness") +
+  scale_fill_manual(values = region_colors) +
+  guides(fill = "none") +
+  coord_cartesian(ylim = c(0.5, 0.8))
+
+#ggsave("./poster_plots/evenness.png", width = 2.94, height = 2.94, dpi = 400)
+ggsave("./plots/merged/descriptive/evenness/regional-J.png", width = 10, height = 10, dpi = 400)
+
+for (id in subject_ids) {
+  curr <- ggplot(subset(by_scan_even, subject_id == id), aes(x = factor(scan), y = J, color = factor(region, c("H", "B", "T")), group = region)) +
+    geom_line(linewidth = 1, alpha = 0.75) +
+    geom_point(size = 3) +
+    labs(x = "Block number",
+         y = "Evenness",
+         color = "Region",
+         title = id) +
+    coord_cartesian(ylim = c(0, 1.0)) +
+    theme_nolines
+    
+  ggsave(paste("./plots/merged/descriptive/evenness/", id, "-J.png", sep = ""), width = 20, height = 10, dpi = 400)
+}
+
+```
+
+## Density Metrics
+
+Hormone density is calculated for each donor. Note that 2 pancreata did not have associated tissue area data and were therefore excluded from this computation. 
+```{r density calculation}
+
+density_df <- as.data.frame(matrix(nrow = 0, ncol = 8))
+by_size_df <- as.data.frame(matrix(nrow = 0, ncol = 5))
+
+dens_subject_ids <- c("H95", "H117", "H127", "H133", "H135", "H145", "H154", "H164")
+
+for (id in dens_subject_ids) {
+  curr_subject_df <- whole_df[whole_df$subject_id == id, ]
+  print(unique(curr_subject_df$subject_id))
+  
+  scan_list <- unique(curr_subject_df$Original_Scan)
+  
+  for (scan in scan_list) {
+    
+    curr_scan_df <- curr_subject_df[curr_subject_df$Original_Scan == scan, ]
+    true_area <- get_true_area(panc_areas_df, id, scan)
+    
+    #number of islets per unit tissue area is in cm^2
+    islet_density <- nrow(curr_scan_df) / (true_area / 10000)
+    total_hormone_area <- curr_scan_df %>%
+                            summarize(hormone_density = sum(`Fluorescent Area`) / true_area,
+                                      ins_density = sum(Beta) / true_area,
+                                      gcg_density = sum(Alpha) / true_area,
+                                      sst_density = sum(Delta) / true_area)
+    
+    nissc_density_df <- curr_scan_df %>%
+      filter(ied < nissc_cutoff) %>%
+        summarize(area_density = sum(Area) / true_area,
+                  region = first(Region),
+                  org_scan = scan,
+                  type = "nissc",
+                  subject_id = id) 
+    islet_density_df <- curr_scan_df %>%
+      filter(ied >= nissc_cutoff) %>%
+        summarize(area_density = sum(Area) / true_area,
+                  region = first(Region),
+                  org_scan = scan,
+                  type = "islet",
+                  subject_id = id)
+    
+    by_size_df <- rbind(by_size_df, nissc_density_df)
+    by_size_df <- rbind(by_size_df, islet_density_df)
+    
+    total_hormone_area$numerical_density <- islet_density
+    total_hormone_area$org_scan <- scan
+    total_hormone_area$subject_id <- id
+    total_hormone_area$region <- curr_scan_df$Region[1]
+    
+    colnames(density_df) <- colnames(total_hormone_area)
+    density_df <- rbind(density_df, total_hormone_area)
+  }
+}
+
+write_csv(density_df, "./generated_data/merged/descriptive/merged-density.csv")
+write_csv(by_size_df, "./generated_data/merged/descriptive/merged-by-size-density.csv")
+
+```
+
+Tables generated in the previous chunk are plotted. Only hormone densities were used in the final publication, though niSSC and islet densities are also presented here. 
+
+```{r density plot}
+
+density_df <- read_csv("./generated_data/merged/descriptive/merged-density.csv")
+by_size_df <- read_csv("./generated_data/merged/descriptive/merged-by-size-density.csv")
+
+regional_densities <- density_df %>%
+  group_by(subject_id, region) %>%
+  summarize(regional_hormone_mean = mean(hormone_density),
+            regional_numerical_mean = mean(numerical_density),
+            Beta = mean(ins_density),
+            Alpha = mean(gcg_density),
+            Delta = mean(sst_density)) %>%
+  pivot_longer(c(regional_hormone_mean, regional_numerical_mean, Beta, Alpha, Delta), names_to = "grouping", values_to = "density") %>%
+  drop_na() 
+
+comps <- combn(c("H", "B", "T"), 2)
+comps <- list(c("H", "B"), c("H", "T"), c("B", "T"))
+
+region_means <- regional_densities %>%
+  filter(grouping == "regional_hormone_mean") %>%
+  select(!grouping)
+
+#regional 
+ggplot(filter(regional_densities, grouping %in% c("Beta", "Alpha", "Delta")), aes(x = factor(region, c("H", "B", "T")), y = density)) +
+  stat_summary(data = region_means, fun = "mean", geom = "point", shape = 18, aes(y = density, fill = "total")) + 
+  geom_signif(data = region_means, aes(x = region), comparisons = comps, 
+              map_signif_level = TRUE, 
+              #step_increase = 0.1,
+              y_position = c(0.0075, 0.013, 0.015),
+              textsize = 2) + 
+  geom_boxplot(outlier.shape = NA, linewidth = 0.25, position = "identity", alpha = 0.8, aes(fill = factor(grouping))) +
+  geom_jitter(alpha= 0.8, aes(shape = factor(grouping, hormone_order), fill = factor(grouping, hormone_order)), size = 0.5, stroke = 0.25) + 
+  labs(x = "Region",
+       y = "Hormone density") +
+  guides(fill = "none", shape = "none") + 
+  theme_nolines + 
+  scale_shape_manual(values = fill_shapes, labels = hormone_labels) + 
+  scale_fill_manual(values = hormone_colors, labels = hormone_labels)
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/merged-regional-density.png", width = 1.66, height = 2.51, dpi = 600)
+
+#scan
+for (id in subject_ids) {
+  curr <- ggplot(subset(density_df, subject_id == id), aes(x = factor(org_scan), group = 1)) +
+    geom_line(aes(y = ins_density, color = "INS")) +
+    geom_point(aes(y = ins_density, color = "INS"), shape = 16) +
+    geom_line(aes(y = gcg_density, color = "GCG")) +
+    geom_point(aes(y = gcg_density, color = "GCG"), shape = 17) +
+    geom_line(aes(y = sst_density, color = "SST")) +
+    geom_point(aes(y = sst_density, color = "SST"), shape = 15) +
+    theme_nolines +
+    labs(x = "Block number",
+         y = "Hormone density",
+         title = id,
+         color = "Hormone") +
+    scale_color_manual(values = hormone_colors)
+  print(curr)
+  
+  curr <- ggplot(subset(density_df, subject_id == id), aes(x = factor(org_scan), y = numerical_density, group = 1)) +
+    geom_bar(stat = "identity")
+}
+```
+
+## Islet "Species" Plotting
+
+Islets are organized into subpopulations defined by their hormone positivity and a series of quantifications are calculated on each. Species is used as an umbrella term for these different hormone combinations. Quanitifications include: Hormone proportion in each species, species frequency, frequencies in each size bin, and are also divided up by region.
+
+Lines used to generate the legend are commented out. 
+
+```{r species plot, fig.width = 20, fig.height = 6}
+species_list <- unique(whole_df$islet_species)
+print(species_list)
+
+sp_labels <- c(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+  
+#calculate frequencies across whole pancreas
+species_counts <- whole_df %>%
+  group_by(subject_id) %>%
+  count(islet_species) %>%
+  group_by(subject_id) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+for (species in unique(species_counts$islet_species)) {
+  curr_sub_df <- subset(species_counts, islet_species == species) %>%
+    mutate(islet_species = recode(islet_species, !!!sp_labels))
+  print(paste(unique(curr_sub_df$islet_species), "mean:", mean(curr_sub_df$proportion), sd(curr_sub_df$proportion)))
+}
+
+
+#calculate frequencies per region
+species_counts_region <- whole_df %>%
+  group_by(subject_id, Region) %>%
+  count(islet_species) %>%
+  group_by(subject_id, Region) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, Region, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+#calculate frequencies per size bin
+species_counts_ied <- whole_df %>%
+  group_by(subject_id, ied_bin) %>%
+  count(islet_species) %>%
+  group_by(subject_id, ied_bin) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, ied_bin, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+species_counts_type <- whole_df %>%
+  group_by(subject_id, type_bin) %>%
+  count(islet_species) %>%
+  group_by(subject_id, type_bin) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, type_bin, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+#calculate frequencies per scan
+species_counts_scan <- whole_df %>%
+  group_by(subject_id, Original_Scan) %>%
+  count(islet_species) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, Original_Scan, islet_species) %>%
+  transmute(proportion = n / total_n)
+  
+
+#calculate frequencies for nissc vs islet 
+species_counts_nissc <- whole_df %>%
+  group_by(subject_id, is_nissc = ied < nissc_cutoff) %>%
+  count(islet_species) %>%
+  group_by(subject_id, is_nissc) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, is_nissc, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+#plot frequencies for whole panc
+ggplot(species_counts, aes(x = factor(islet_species, species_plotting$actual), y = proportion, fill = factor(islet_species, species_plotting$actual))) + 
+  geom_boxplot(outliers = FALSE, linewidth = 0.25) +
+  geom_point(position = position_dodge2(0.85, preserve = "single"), size = 0.5, stroke = 0.25, alpha = 0.8, shape = 21) + 
+  #facet_wrap(~ subject_id) + 
+  labs(x = "Islet hormone positivity", 
+       y = "% of all islets") +
+  guides(fill = "none") +
+  theme_nolines +
+  scale_x_discrete(labels = species_plotting$label) +
+  scale_fill_manual(values = palette.colors(7))
+
+ggsave("./plots/merged/descriptive/proportions/of-total/other/species_prop.png", width = 6.8, height = 2.18, dpi = 600)
+
+#plot frequencies for regional
+ggplot(species_counts_region, aes(x = factor(islet_species, species_plotting$actual), y = proportion, fill = factor(Region, c("H", "B", "T")))) + 
+  geom_boxplot(outliers = FALSE) +
+  geom_jitter(position = position_dodge2(0.85, preserve = "single"), size = 0.5, aes(shape = factor(Region, c("H", "B", "T"))), alpha = 0.8) + 
+  #facet_wrap(~ subject_id) + 
+  labs(x = "Islet hormone positivity", 
+       y = "% of region islets",
+       fill = "Region",
+       shape = "Region") +
+  guides(alpha = "none", fill = "none", shape = "none") +
+  theme_nolines +
+  scale_x_discrete(labels = species_plotting$label) +
+  scale_fill_manual(values = region_colors) + 
+  scale_shape_manual(values = c(21, 23, 25))
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/species-regional_prop.png", width = 4.28, height = 2.18, dpi = 600)
+
+#for_legend <- ggplot(species_counts_region, aes(x = factor(islet_species, species_plotting$actual), y = proportion, fill = factor(Region, #c("H", "B", "T")))) + 
+#  geom_boxplot(outliers = FALSE) +
+#  geom_jitter(position = position_dodge2(0.85, preserve = "single"), aes(shape = factor(Region, c("H", "B", "T"))), alpha = 0.8) + 
+#  #facet_wrap(~ subject_id) + 
+#  labs(x = "Islet hormone positivity", 
+#       y = "% of region islets",
+#       fill = "Region",
+#       shape = "Region") +
+#  guides(alpha = "none") +
+#  theme_nolines +
+#  scale_x_discrete(labels = species_plotting$label) +
+#  scale_fill_manual(values = region_colors) + 
+#  scale_shape_manual(values = c(21, 23, 25))
+
+#legend <- get_legend(for_legend)
+#ggdraw(legend)
+#ggsave("./region_legend.png", width = 5, height = 10, dpi = 400)
+
+#plot frequencies for regional, region on x 
+ggplot(species_counts_region, aes(x = factor(Region, c("H", "B", "T")), y = proportion, fill = factor(islet_species, species_plotting$actual))) +
+  geom_boxplot(outliers = FALSE) + 
+  geom_jitter(position = position_dodge2(0.85, preserve = "single"), shape = 21, alpha = 0.8) +
+  #facet_wrap(~ subject_id) + 
+  labs(x = "Region",
+       y = "% of region islets",
+       fill = "Islet hormone positivity") +
+  theme_nolines +
+  scale_fill_manual(values = palette.colors(), labels = species_plotting$label) +
+  theme(panel.grid.major.y = element_line(linetype = 2))
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-region/species-regional-translated_prop.png", width = 20, height = 10, dpi = 400)
+
+#for_legend <- ggplot(species_counts_region, aes(x = factor(Region, c("H", "B", "T")), y = proportion, fill = factor(islet_species, #species_plotting$actual))) +
+#  geom_boxplot(outliers = FALSE) + 
+#  geom_jitter(position = position_dodge2(0.85, preserve = "single"), shape = 21, alpha = 0.8) +
+#  #facet_wrap(~ subject_id) + 
+#  labs(x = "Region",
+#       y = "% of region islets",
+#       fill = "Islet species") +
+#  theme_nolines +
+#  scale_fill_manual(values = palette.colors(), labels = species_plotting$label) +
+#  theme(panel.grid.major.y = element_line(linetype = 2))
+
+#legend <- get_legend(for_legend)
+#ggdraw(legend)
+#ggsave("./species_legend.png", height = 10, width = 5, dpi = 400)
+
+#plot frequencies for bins
+ied_means <- species_counts_ied %>%
+  group_by(ied_bin, islet_species) %>%
+  summarize(mean_prop = mean(proportion),
+            sd_prop = sd(proportion))
+
+
+ggplot(ied_means, aes(x = factor(ied_bin, ordered_bins$ied), y = mean_prop, fill = factor(islet_species, species_plotting$actual), group = islet_species)) + 
+  geom_bar(stat = "identity", position = "fill") + 
+  #geom_errorbar(aes(ymin = mean_prop - sd_prop, ymax = mean_prop + sd_prop), width = .2, position = position_stack()) + 
+  scale_fill_manual(values = palette.colors(n = 7), labels = species_plotting$label) +
+  labs(x = "IED bin",
+       y = "Mean % of islets",
+       fill = "Hormone positivity") +
+  theme_nolines + 
+  coord_cartesian(expand = FALSE) +
+  guides(fill = "none") +
+  scale_x_discrete(labels = 1:11)
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/species-ied_prop.png", width = 1.9, height = 2.18, dpi = 600)
+
+
+#nissc
+ggplot(species_counts_nissc, aes(x = factor(is_nissc, c("TRUE", "FALSE")), y = proportion, fill = factor(islet_species, species_plotting$actual))) +
+  geom_boxplot(outliers = FALSE, position = position_dodge(width = 0.85)) + 
+  geom_jitter(position = position_dodge2(0.85, preserve = "single"), shape = 21, alpha = 0.8) +
+  #facet_wrap(~ subject_id) + 
+  labs(y = "% of islets",
+       fill = "Islet hormone positivity") +
+  scale_fill_manual(values = palette.colors(7), labels = species_plotting$label) +
+  scale_x_discrete(labels = c("NiSSC", "Islet")) + 
+  theme_nissc +
+  guides(fill = "none")
+
+ggsave("./plots/merged/descriptive/proportions/of-total/other/species-nissc-no-legend_prop.png", width = 20, height = 10, dpi = 400)
+
+#type
+ggplot(species_counts_type, aes(x = factor(type_bin, ordered_bins$type), y = proportion, fill = factor(islet_species, species_plotting$actual))) + 
+  geom_boxplot(outliers = FALSE, position = position_dodge(width = 1)) +
+  geom_jitter(position = position_dodge2(width = 1), shape = 21, alpha = 0.75) +
+  #facet_wrap(~ subject_id) + 
+  labs(x = "IED",
+       y = "% of islets",
+       fill = "Islet hormone positivity") +
+  scale_fill_manual(values = palette.colors(7), labels = species_plotting$label) +
+  theme_lines + 
+  guides(fill = "none")
+
+ggsave("./plots/merged/descriptive/proportions/of-total/by-size/species-type_prop.png", width = 20, height = 10, dpi = 400)
+
+#scan
+ggplot(species_counts_scan, aes(x = factor(islet_species, species_plotting$actual), y = proportion, fill = factor(islet_species, species_plotting$actual))) + 
+  geom_boxplot(outliers = FALSE, linewidth = 0.25) +
+  geom_jitter(position = position_jitterdodge(), size = 0.5, stroke = 0.25, alpha = 0.8, shape = 21) + 
+  facet_wrap(~ factor(subject_id, subject_ids), nrow = 2, labeller = group_labels) + 
+  labs(x = "Islet subpopulation", 
+       y = "% of slice islets",
+       shape = "Region") +
+  guides(alpha = "none", fill = "none", shape = "none") +
+  theme_nolines +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  scale_x_discrete(labels = species_plotting$label) +
+  scale_fill_manual(values = palette.colors(7))
+
+ggsave("./plots/merged/supplement/species-props-scan.png", width = 7, height = 3.1, dpi = 600)
+
+#proportion of mono-hormone
+mono_hormones = c("ins-neg gcg-pos sst-neg", "ins-pos gcg-neg sst-neg", "ins-neg gcg-neg sst-pos")
+
+species_counts_mono <- subset(whole_df, islet_species %in% mono_hormones) %>%
+  group_by(subject_id) %>%
+  count(islet_species) %>%
+  group_by(subject_id) %>%
+  mutate(total_n = sum(n)) %>%
+  group_by(subject_id, islet_species) %>%
+  transmute(proportion = n / total_n)
+
+species_counts_mono <- species_counts_mono %>%
+  group_by(subject_id, islet_species) %>%
+  mutate(mean_prop = mean(proportion))
+
+
+ggplot(species_counts_mono, aes(x = factor(islet_species, species_plotting$actual), y = proportion, fill = factor(islet_species, species_plotting$actual))) + 
+  geom_boxplot(outliers = FALSE) +
+  geom_point(position = position_dodge2(0.85, preserve = "single"), alpha = 0.8, shape = 21) + 
+  #facet_wrap(~ subject_id) + 
+  labs(x = "Islet hormone positivity", 
+       y = "% of mono-hormone islets") +
+  guides(fill = "none") +
+  theme_nolines +
+  scale_x_discrete(labels = species_plotting$label) +
+  scale_fill_manual(values = palette.colors(7))
+
+```
+
+## Table Stats ****
+
+```{r table}
+
+#stats: prop of nissc
+#       prop of each species
+#       prop of each hormone
+#want mean across SUBJECTS plus/minus sd
+
+mapping <- c("ins-neg gcg-neg sst-pos" = "SST",
+             "ins-neg gcg-pos sst-neg" = "GCG",
+             "ins-neg gcg-pos sst-pos" = "GCG SST",
+             "ins-pos gcg-neg sst-neg" = "INS",
+             "ins-pos gcg-neg sst-pos" = "INS SST",
+             "ins-pos gcg-pos sst-neg" = "INS GCG",
+             "ins-pos gcg-pos sst-pos" = "INS GCG SST") 
+
+group_labels <- c(
+  "H95" = "1",
+  "H117" = "2",
+  "H127" = "3",
+  "H133" = "4",
+  "H135" = "5",
+  "H145" = "6",
+  "H154" = "7",
+  "H164" = "8",
+  "H68" = "9",
+  "H150" = "10")
+
+rename_col <- function(x, mapping) {
+  x_char <- as.character(x)
+  x_char[x_char %in% names(mapping)] <- mapping[x_char[x_char %in% names(mapping)]]
+  x_char
+}
+
+#size bins
+table_data_sp <- whole_df %>%
+  group_by(subject_id, type_bin) %>%
+  mutate(total_n = n()) %>%
+  group_by(subject_id, type_bin, islet_species) %>%
+  summarize(species_prop = n() / first(total_n)) #%>%
+  # group_by(type_bin, islet_species) %>%
+  # summarize(species_prop_mean = mean(species_prop),
+  #           species_prop_sd = sd(species_prop))
+
+table_data_sp$islet_species <- rename_col(table_data_sp$islet_species, mapping)
+temp <- table_data_sp %>%
+  mutate(subject_id = recode(subject_id, !!!group_labels))
+
+write_csv(temp, "./temp.csv")
+
+table_data_sp <- table_data_sp %>%
+  pivot_wider(
+    id_cols = type_bin,
+    names_from = islet_species,
+    values_from = c(species_prop_mean, species_prop_sd)
+  )
+
+#write_csv(table_data_sp, "./temp.csv")
+
+table_data_areas <- whole_df %>%
+  group_by(subject_id) %>%
+  group_modify(~ get_total_proportion(.x, "type_bin")) #%>%
+  #group_by(bin, hormone_type) %>%
+  #summarize(hormone_prop_mean = mean(hormone_prop),
+            #hormone_prop_sd = sd(hormone_prop))
+
+table_data_area <- table_data_areas %>%
+  pivot_wider(id_cols = bin,
+              names_from = hormone_type,
+              values_from = c(hormone_prop_mean, hormone_prop_sd))
+
+#write_csv(table_data_area, "./temp.csv")
+
+#regional bins
+table_data_nissc <- whole_df %>%
+  mutate(is_nissc = ifelse(ied < nissc_cutoff, "nissc", "islet")) %>%
+  group_by(subject_id, Region) %>%
+  mutate(total_n = n()) %>%
+  filter(is_nissc == "nissc") %>%
+  summarize(nissc_prop = n() / first(total_n)) #%>%
+  # group_by(Region) %>%
+  # summarize(nissc_prop_mean = mean(nissc_prop),
+  #           nissc_prop_sd = sd(nissc_prop)) 
+
+write_csv(table_data_nissc, "./temp.csv")
+
+table_data_sp_reg <- whole_df %>%
+  group_by(subject_id, Region) %>%
+  mutate(total_n = n()) %>%
+  group_by(subject_id, Region, islet_species) %>%
+  summarize(species_prop = n() / first(total_n)) #%>%
+  # group_by(Region, islet_species) %>%
+  # summarize(species_prop_mean = mean(species_prop),
+  #           species_prop_sd = sd(species_prop))
+
+table_data_sp_reg$islet_species <- rename_col(table_data_sp_reg$islet_species, mapping)
+
+table_data_sp_reg <- table_data_sp_reg %>%
+  pivot_wider(
+    id_cols = Region,
+    names_from = islet_species,
+    values_from = c(species_prop_mean, species_prop_sd)
+  )
+
+write_csv(table_data_sp_reg, "./temp.csv")
+
+table_data_area_reg <- whole_df %>%
+  group_by(subject_id) %>%
+  group_modify(~ get_total_proportion(.x, "Region")) #%>%
+  # group_by(bin, hormone_type) %>%
+  # summarize(hormone_prop_mean = mean(hormone_prop),
+  #           hormone_prop_sd = sd(hormone_prop)) %>%
+  # pivot_wider(id_cols = bin,
+  #             names_from = hormone_type,
+  #             values_from = c(hormone_prop_mean, hormone_prop_sd))
+
+write_csv(table_data_area_reg, "./temp.csv")
+```
+
