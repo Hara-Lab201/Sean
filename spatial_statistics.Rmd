@@ -365,79 +365,13 @@ for (id in subject_ids) {
     
   }
 }
-
-
-#compute proportion of values above/below significance threshold
-count_df <- merged_ripleys_facet_df %>%
-  group_by(group_name) %>%
-  summarize(sig_prop = sum(obs > hi | obs < lo) / n())
-
-count_mean_df <- merged_ripleys_df %>%
-  summarize(sig_prop = sum(obs > hi | obs < lo) / n(),
-            group_name = "all islets")
-
-count_df <- count_df %>%  
-  add_row(count_mean_df)
-
-col_order <- c("(10,40]", "(40,100]", "(100,200]", "(200, Inf]", "INS", "GCG", "SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST", "H", "B", "T", "all-islets")
-
-new_labels <- c("(-Inf,40]" = "(10,40]",
-                   "ins-neg gcg-neg sst-pos" = "SST",
-                   "ins-neg gcg-pos sst-neg" = "GCG",
-                   "ins-neg gcg-pos sst-pos" = "GCG SST",
-                   "ins-pos gcg-neg sst-neg" = "INS",
-                   "ins-pos gcg-neg sst-pos" = "INS SST",
-                   "ins-pos gcg-pos sst-neg" = "INS GCG",
-                   "ins-pos gcg-pos sst-pos" = "INS GCG SST")
-
-#good ones
-count_df <- merged_ripleys_facet_df %>%
-  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
-  group_by(group_name, subject_id, org_scan) %>%
-  summarize(is_signif_sc = any(is_signif),
-            region = first(Region)) %>%
-  ungroup() %>% 
-  mutate(group_name = replace_values(group_name, from = names(new_labels), to = unname(new_labels)))
-
-prop_groups_df <- count_df %>%
-  group_by(group_name) %>%
-  summarize(sig_prop = sum(is_signif_sc == TRUE) / n()) %>%
-  ungroup() 
-
-prop_groups_reg_df <- count_df %>%
-  group_by(group_name, region) %>%
-  summarize(sig_prop = sum(is_signif_sc == TRUE) / n()) %>%
-  ungroup()
-  
-count_mean_df <- merged_ripleys_df %>%
-  mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
-  group_by(subject_id, org_scan) %>%
-  summarize(is_signif_sc = any(is_signif),
-            region = first(Region),
-            group_name = "all islets") %>%
-  ungroup()
-
-prop_mean_df <- count_mean_df %>%
-  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
-            group_name = "all islets")
-
-prop_reg_df <- count_mean_df %>%
-  group_by(region) %>%
-  summarize(sig_prop = sum(is_signif_sc == TRUE) / n(),
-            group_name = first(region)) %>%
-  ungroup() %>%
-  select(group_name, sig_prop)
-
-prop_groups_df <- rbind(prop_groups_df, prop_reg_df)
-prop_groups_df <- rbind(prop_groups_df, prop_mean_df)
-prop_groups_df <- prop_groups_df %>%
-  arrange(factor(group_name, levels = col_order))
-  
-write_csv(prop_groups_df, "./generated_data/merged/spatial/ripleys/significance-counts_ripleys.csv")
-
 ```
 
 ## Empty-space Function
+
+The empty-space function is calculated per-slice per-donor on all islets and each subpopulation defined by the type_bin and islet_species columns. Note the point cutoff of 10. 99 simulations of CSR are used to generate the confidence envelope. 
+
+Plots are generated subject by subject and then merged due to the compute time. 
 
 ```{r f(t)}
 
@@ -512,7 +446,7 @@ write_csv(f_df, "./generated_data/merged/spatial/empty-space/f-all-islets.csv")
 write_csv(f_faceted_df, "./generated_data/merged/spatial/empty-space/f-faceted.csv")
 ```
 
-F(t) Plotting
+This cell plots the previously generated data. Values are normalized, so that the expected function under CSR is the horizontal line F(x) = 0, by subtracting the theoretical value from all values in the dataframe. 
 
 ```{r f(t) plotting}
 f_df <- read.csv("./generated_data/merged/spatial/empty-space/f-all-islets.csv")
@@ -533,6 +467,7 @@ group_labels <- as_labeller(c(
 
 facet_order <- c("ins-pos gcg-neg sst-neg", "ins-neg gcg-pos sst-neg", "ins-neg gcg-neg sst-pos", "ins-pos gcg-pos sst-neg", "ins-pos gcg-neg sst-pos", "ins-neg gcg-pos sst-pos", "ins-pos gcg-pos sst-pos", "(-Inf,40]", "(40,100]", "(100,200]", "(200, Inf]")
 
+#computing the two normalized dataframes
 norm_df <- f_df %>%
   mutate(obs = obs - theo,
          lo = lo - theo,
@@ -546,6 +481,7 @@ norm_faceted_df <- f_faceted_df %>%
          theo = theo - theo)
 
 
+#build per-subject per-section plots 
 for (id in subject_ids) {
   curr_all_df <- norm_df %>%
     filter(subject_id == id)
@@ -556,7 +492,7 @@ for (id in subject_ids) {
   
   scan_list <- sort(unique(curr_all_df$org_scan))
   
-  if(!identical(scan_list, sort(unique(curr_faceted_df$org_scan)))){
+  if(!identical(scan_list, sort(unique(curr_faceted_df$org_scan)))){ #sanity check to confirm that the normalized and original files match
     print("ERROR: different scan lists")
   }
 
@@ -567,7 +503,8 @@ for (id in subject_ids) {
       filter(org_scan == scan)
     
     print(unique(curr_all_scan$org_scan))
-      
+    
+    #plot generation for current section
     ggplot(curr_faceted_scan, aes(x = r, y = obs)) + 
       geom_line(aes(y = lo), linetype = "dotted", color = "red") +
       geom_line(aes(y = hi), linetype = "dotted", color = "red") + 
@@ -582,6 +519,8 @@ for (id in subject_ids) {
   }
 }
 
+
+#compute the proportion of significant values in each bin
 col_order <- c("(10,40]", "(40,100]", "(100,200]", "(200, Inf]", "INS", "GCG", "SST", "INS GCG", "INS SST", "GCG SST", "INS GCG SST", "H", "B", "T", "all-islets")
 
 new_labels <- c("(-Inf,40]" = "(10,40]",
@@ -627,7 +566,6 @@ for (id in subject_ids) {
   f_reg_df <- rbind(f_reg_df, curr_subject_df)
 }
 
-#good ones
 count_df <- f_faceted_df %>%
   mutate(is_signif = ifelse(obs > hi | obs < lo, TRUE, FALSE)) %>%
   group_by(group, subject_id, org_scan) %>%
@@ -671,8 +609,7 @@ write_csv(prop_groups_df, "./generated_data/merged/spatial/empty-space/significa
 
 ## Border distance
 
-Border distances calculation
-
+Border distance is computed for all points for each subject for each section. In this case, there is no need to sort by populations, as border distance is not calculated relative to other points.
 ```{r bdist}
 
 buffer_value <- 10
@@ -701,7 +638,7 @@ for (id in subject_ids) {
     tissue_data <- get_tissue_data(curr_scan_df)
     dists <- bdist.points(tissue_data$ppp)
     
-    print(unique(tissue_data$ppp$x == curr_scan_df$X))
+    print(unique(tissue_data$ppp$x == curr_scan_df$X)) #check for point alignment between the two dataframes
     
     curr_dist_df$dist <- dists
     curr_dist_df$species <- curr_scan_df$islet_species
@@ -718,7 +655,7 @@ write_csv(bdist_df, "./generated_data/merged/spatial/bdist/bdist.csv")
 
 ```
 
-Border distance plotting
+Previously computed border distance values are scaled and plotted. 
 
 ```{r bdist plotting, fig.width = 20}
 bdist_df <- read.csv("./generated_data/merged/spatial/bdist/bdist.csv")
@@ -826,18 +763,58 @@ ggsave("./plots/merged/spatial/bdist/all-islets_bdist.png", width = 7.28, height
 
 ```
 
-Manual Comp
+## Border distance statistical test
 
-```{r}
-#H127-24
+A Kruskal-Wallis test is performed on the scaled border distance values and the effect size is computed using Eta^2. 
 
-#H135-23
+```{r bdist sig, fig.width = 20}
+bdist_df <- read.csv("./generated_data/merged/spatial/bdist/bdist.csv")
 
-#H164-22
+area_df <- whole_df %>%
+  group_by(subject_id, Original_Scan) %>%
+  summarize(t_area = area.owin(get_tissue_data(.data)$w))
 
+get_curr_area <- function(sub_id, sc) {
+  area <- area_df %>%
+      filter(subject_id == sub_id, Original_Scan == sc) %>%
+      pull(t_area)
+  
+  return(area)
+}
+
+group_labels <- list(
+  "ins-pos gcg-neg sst-neg" = "INS",
+  "ins-neg gcg-pos sst-neg" = "GCG",
+  "ins-neg gcg-neg sst-pos" = "SST",
+  "ins-pos gcg-pos sst-neg" = "INS GCG",
+  "ins-pos gcg-neg sst-pos" = "INS SST",
+  "ins-neg gcg-pos sst-pos" = "GCG SST",
+  "ins-pos gcg-pos sst-pos" = "INS GCG SST")
+
+library(rstatix)
+
+bdist_norm_df <- bdist_df %>%
+  group_by(subject_id, org_scan) %>%
+  mutate(norm_dist = scales::rescale(dist)) %>%
+  ungroup()
+
+curr_krusk <- kruskal.test(norm_dist ~ species, data = bdist_norm_df)
+print(curr_krusk$statistic)
+H <- unname(curr_krusk$statistic)
+k <- length(unique(bdist_df$species))
+N <- nrow(bdist_df)
+
+eta2 <- (H - (k + 1)) / (N - k)
+print(eta2)
+
+
+detach("package:rstatix", unload = TRUE)
 ```
 
+
 ## Example figures
+
+This section generates the representative plots for use in figures. 
 
 ```{r}
 merged_ripleys_facet_df <- read_csv("./generated_data/merged/spatial/ripleys/merged-faceted_ripleys.csv")
