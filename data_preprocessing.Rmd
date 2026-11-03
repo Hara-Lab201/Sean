@@ -4,7 +4,7 @@ author: "Sean Dufault-Hunter"
 output: html_notebook
 ---
 
-##Setup
+## Setup
 Loads all required packages and functions.
 
 ```{r setup}
@@ -44,9 +44,9 @@ Merging was necessary as files were organized by donor. General process is as fo
   2) Sum fluorescence of INS, GCG and SST channels into total fluorescent area
   3) Compute IED, organize into bins
   4) Add "species" data by checking hormone area in each islet
-    i) Islets not marked as positive for any hormones were culled, assumed to be artifacts (n = 7)
+    i) Islets not marked as positive for any hormones were removed, assumed to be artifacts (n = 7)
   5) Basic visualizations are plotted to check data
-  6) Treated dataframes are merged into one table, saved
+  6) Processed dataframes are merged into one table, saved
 ```{r preprocessing}
 merged_data <- data.frame()
 
